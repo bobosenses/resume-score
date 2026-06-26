@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Score Feedback Terminal</title>
+<style>
+:root {
+  --bg: #f4f1ea;
+  --ink: #151515;
+  --muted: #666158;
+  --line: #27231e;
+  --hair: #bbb2a5;
+  --paper: #fffdf7;
+  --bad: #8f1f1b;
+  --good: #1f5b38;
+  --warn: #8a5a00;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "Noto Sans Mono CJK SC", monospace;
+}
+button, input, select {
+  font: inherit;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  height: 28px;
+}
+button { padding: 0 12px; cursor: pointer; text-transform: uppercase; }
+button:hover { background: #ebe4d7; }
+input, select { padding: 0 7px; min-width: 0; }
+.wrap { max-width: 1680px; margin: 0 auto; padding: 18px 22px 30px; }
+.topline {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 2px solid var(--line);
+  padding-bottom: 9px;
+  letter-spacing: .02em;
+}
+.title { font-size: 18px; font-weight: 700; text-transform: uppercase; }
+.sub { color: var(--muted); }
+.section-title {
+  margin-top: 18px;
+  padding: 5px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.filters {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(90px, 1fr)) auto auto;
+  gap: 8px;
+  margin-top: 12px;
+  align-items: end;
+}
+.field label { display: block; color: var(--muted); font-size: 11px; margin-bottom: 2px; text-transform: uppercase; }
+.field input, .field select { width: 100%; }
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(110px, 1fr));
+  border: 1px solid var(--line);
+  border-left: none;
+  margin-top: 12px;
+  background: var(--paper);
+}
+.metric {
+  border-left: 1px solid var(--line);
+  padding: 8px 10px;
+  min-height: 48px;
+}
+.metric .k { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+.metric .v { font-size: 18px; font-weight: 700; }
+.main {
+  display: grid;
+  grid-template-columns: minmax(720px, 1.25fr) minmax(420px, .75fr);
+  gap: 14px;
+  margin-top: 12px;
+}
+.panel {
+  border: 1px solid var(--line);
+  background: var(--paper);
+  min-height: 240px;
+}
+.panel-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  border-bottom: 1px solid var(--line);
+  padding: 7px 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.table-wrap { overflow: auto; max-height: calc(100vh - 270px); }
+table { width: 100%; border-collapse: collapse; }
+th, td { border-bottom: 1px solid var(--hair); padding: 6px 7px; text-align: left; vertical-align: top; }
+th { position: sticky; top: 0; background: #e8dfd2; border-bottom: 1px solid var(--line); font-weight: 700; text-transform: uppercase; z-index: 1; }
+tr { cursor: pointer; }
+tbody tr:hover { background: #f0e9dc; }
+tr.active { background: #e5dccf; }
+.score { text-align: right; font-weight: 700; }
+.type-dislike { color: var(--bad); font-weight: 700; }
+.type-like { color: var(--good); font-weight: 700; }
+.muted { color: var(--muted); }
+.id { color: var(--muted); font-size: 11px; }
+.feedback { max-width: 420px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pager { display: flex; justify-content: space-between; align-items: center; padding: 8px 9px; border-top: 1px solid var(--line); }
+.detail { padding: 10px 11px; overflow: auto; max-height: calc(100vh - 230px); }
+.kv { display: grid; grid-template-columns: 120px 1fr; border-bottom: 1px solid var(--hair); padding: 5px 0; }
+.kv b { color: var(--muted); font-weight: 400; text-transform: uppercase; }
+pre {
+  margin: 8px 0 14px;
+  padding: 9px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #f7f2e8;
+  border: 1px solid var(--hair);
+  max-height: 260px;
+  overflow: auto;
+}
+.status { color: var(--muted); }
+.status.err { color: var(--bad); font-weight: 700; }
+.status.ok { color: var(--good); }
+.warn { color: var(--warn); }
+@media (max-width: 1100px) {
+  .filters { grid-template-columns: repeat(2, minmax(140px, 1fr)); }
+  .metrics { grid-template-columns: repeat(2, minmax(120px, 1fr)); }
+  .main { grid-template-columns: 1fr; }
+  .table-wrap, .detail { max-height: none; }
+}
+@media print {
+  body { background: #fff; color: #000; }
+  .filters, .pager, button { display: none; }
+  .wrap { max-width: none; padding: 0; }
+  .panel, .metrics, pre { border-color: #000; background: #fff; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topline">
+    <div>
+      <div class="title">Score Feedback Terminal</div>
+      <div class="sub">PORT 3101 / READ ONLY / REDACTED VIEW</div>
+    </div>
+    <div id="clock" class="sub"></div>
+  </div>
+
+  <div class="section-title">Filters</div>
+  <div class="filters">
+    <div class="field"><label>Since</label><input id="since" placeholder="2026-06-24"></div>
+    <div class="field"><label>Until</label><input id="until" placeholder="2026-06-26"></div>
+    <div class="field"><label>Type</label><select id="type"><option value="">ALL</option><option value="dislike">DISLIKE</option><option value="like">LIKE</option></select></div>
+    <div class="field"><label>Min Score</label><input id="minScore" inputmode="decimal" placeholder="80"></div>
+    <div class="field"><label>Max Score</label><input id="maxScore" inputmode="decimal"></div>
+    <div class="field"><label>Project ID</label><input id="projectId"></div>
+    <div class="field"><label>Resume ID</label><input id="resumeId"></div>
+    <div class="field"><label>Keyword</label><input id="q" placeholder="反馈关键词"></div>
+    <button id="apply">Apply</button>
+    <button id="reset">Reset</button>
+  </div>
+
+  <div class="metrics">
+    <div class="metric"><div class="k">Total</div><div id="mTotal" class="v">--</div></div>
+    <div class="metric"><div class="k">Like</div><div id="mLike" class="v">--</div></div>
+    <div class="metric"><div class="k">Dislike</div><div id="mDislike" class="v">--</div></div>
+    <div class="metric"><div class="k">Page Count</div><div id="mPage" class="v">--</div></div>
+    <div class="metric"><div class="k">Offset</div><div id="mOffset" class="v">0</div></div>
+    <div class="metric"><div class="k">Status</div><div id="mStatus" class="v status">INIT</div></div>
+  </div>
+
+  <div class="main">
+    <div class="panel">
+      <div class="panel-head"><span>Feedback Log</span><span id="listMeta" class="muted"></span></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:150px">Time</th>
+              <th style="width:74px">Type</th>
+              <th style="width:70px;text-align:right">Score</th>
+              <th style="width:180px">Project</th>
+              <th>Feedback</th>
+              <th style="width:118px">Resume</th>
+            </tr>
+          </thead>
+          <tbody id="rows"><tr><td colspan="6" class="muted">loading</td></tr></tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <button id="prev">Prev</button>
+        <span id="pageText" class="muted">OFFSET 0</span>
+        <button id="next">Next</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><span>Detail</span><span class="muted">sanitized</span></div>
+      <div id="detail" class="detail muted">Select one feedback row.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+const state = { offset: 0, limit: 50, rows: [], activeId: null, hasMore: false };
+const $ = id => document.getElementById(id);
+
+function tick() { $('clock').textContent = new Date().toLocaleString('zh-CN', {hour12:false}); }
+setInterval(tick, 1000); tick();
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+}
+function clsType(t) { return t === 'dislike' ? 'type-dislike' : t === 'like' ? 'type-like' : ''; }
+function val(id) { return $(id).value.trim(); }
+function setStatus(text, kind) { const el=$('mStatus'); el.textContent=text; el.className='v status ' + (kind || ''); }
+function params(extra) {
+  const p = new URLSearchParams();
+  p.set('limit', state.limit);
+  p.set('offset', state.offset);
+  ['since','until','type','minScore','maxScore','projectId','resumeId','q'].forEach(id => { if (val(id)) p.set(id, val(id)); });
+  if (extra) Object.keys(extra).forEach(k => p.set(k, extra[k]));
+  return p;
+}
+async function getJSON(url) {
+  const r = await fetch(url, {cache: 'no-store'});
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  return data;
+}
+async function loadSummary() {
+  const data = await getJSON('/api/score-feedback/summary?' + params({offset:0, limit:1}).toString());
+  $('mTotal').textContent = data.total ?? 0;
+  $('mLike').textContent = (data.byType && data.byType.like) || 0;
+  $('mDislike').textContent = (data.byType && data.byType.dislike) || 0;
+}
+async function loadList() {
+  setStatus('LOAD', '');
+  $('rows').innerHTML = '<tr><td colspan="6" class="muted">loading</td></tr>';
+  try {
+    const data = await getJSON('/api/score-feedback?' + params().toString());
+    state.rows = data.data || [];
+    state.hasMore = !!(data.page && data.page.hasMore);
+    $('mPage').textContent = state.rows.length;
+    $('mOffset').textContent = state.offset;
+    $('listMeta').textContent = data.generatedAt || '';
+    $('pageText').textContent = 'OFFSET ' + state.offset + ' / LIMIT ' + state.limit;
+    renderRows();
+    setStatus('OK', 'ok');
+    loadSummary().catch(e => console.warn(e));
+  } catch (e) {
+    $('rows').innerHTML = '<tr><td colspan="6" class="status err">' + esc(e.message) + '</td></tr>';
+    setStatus('ERR', 'err');
+  }
+}
+function renderRows() {
+  if (!state.rows.length) {
+    $('rows').innerHTML = '<tr><td colspan="6" class="muted">no rows</td></tr>';
+    return;
+  }
+  $('rows').innerHTML = state.rows.map(r => {
+    const project = (r.project && (r.project.name || r.project.jobTitle)) || r.projectId || '';
+    const score = r.matchScore == null ? '--' : Number(r.matchScore).toFixed(1);
+    const rid = r.resumeId ? String(r.resumeId).slice(0, 10) + '…' : '';
+    return `<tr data-id="${esc(r.feedbackId)}" class="${state.activeId===r.feedbackId?'active':''}">
+      <td>${esc(r.createdAt || '')}</td>
+      <td class="${clsType(r.feedbackType)}">${esc(String(r.feedbackType || '').toUpperCase())}</td>
+      <td class="score">${esc(score)}</td>
+      <td>${esc(project)}<div class="id">${esc(r.projectId || '')}</div></td>
+      <td class="feedback" title="${esc(r.feedbackContent || '')}">${esc(r.feedbackContent || '')}</td>
+      <td><span class="id">${esc(rid)}</span></td>
+    </tr>`;
+  }).join('');
+  Array.from($('rows').querySelectorAll('tr[data-id]')).forEach(tr => {
+    tr.onclick = () => loadDetail(tr.getAttribute('data-id'));
+  });
+}
+async function loadDetail(id) {
+  state.activeId = id;
+  renderRows();
+  $('detail').className = 'detail muted';
+  $('detail').textContent = 'loading detail ' + id;
+  try {
+    const out = await getJSON('/api/score-feedback/detail?id=' + encodeURIComponent(id));
+    const d = out.data || {};
+    const p = d.project || {};
+    const score = d.matchScore == null ? '--' : Number(d.matchScore).toFixed(1);
+    $('detail').className = 'detail';
+    $('detail').innerHTML = `
+      <div class="kv"><b>Feedback ID</b><span>${esc(d.feedbackId)}</span></div>
+      <div class="kv"><b>Created</b><span>${esc(d.createdAt)}</span></div>
+      <div class="kv"><b>Type</b><span class="${clsType(d.feedbackType)}">${esc(String(d.feedbackType || '').toUpperCase())}</span></div>
+      <div class="kv"><b>Score</b><span>${esc(score)}</span></div>
+      <div class="kv"><b>Project</b><span>${esc(p.name || '')} <span class="id">${esc(d.projectId || '')}</span></span></div>
+      <div class="kv"><b>Job</b><span>${esc(p.jobTitle || '')}</span></div>
+      <div class="kv"><b>Resume ID</b><span>${esc(d.resumeId || '')}</span></div>
+      <div class="kv"><b>Match ID</b><span>${esc(d.matchId || '')}</span></div>
+      <div class="section-title">Feedback</div>
+      <pre>${esc(d.feedbackContent || '')}</pre>
+      <div class="section-title">JD Summary</div>
+      <pre>${esc(p.jdText || '')}</pre>
+      <div class="section-title">Match Result Preview</div>
+      <pre>${esc((d.matchResultPreview && d.matchResultPreview.text) || '')}</pre>
+      <div class="section-title">Resume Preview <span class="warn">REDACTED / TRUNCATED</span></div>
+      <pre>${esc((d.resumePreview && d.resumePreview.text) || '')}</pre>
+    `;
+  } catch (e) {
+    $('detail').className = 'detail status err';
+    $('detail').textContent = e.message;
+  }
+}
+$('apply').onclick = () => { state.offset = 0; loadList(); };
+$('reset').onclick = () => { ['since','until','type','minScore','maxScore','projectId','resumeId','q'].forEach(id => $(id).value=''); state.offset=0; loadList(); };
+$('prev').onclick = () => { state.offset = Math.max(0, state.offset - state.limit); loadList(); };
+$('next').onclick = () => { if (state.hasMore) { state.offset += state.limit; loadList(); } };
+['since','until','type','minScore','maxScore','projectId','resumeId','q'].forEach(id => {
+  $(id).addEventListener('keydown', e => { if (e.key === 'Enter') { state.offset = 0; loadList(); } });
+});
+loadList();
+</script>
+</body>
+</html>

@@ -15,6 +15,7 @@ const TEST_CASES_PATH = path.join(__dirname, '..', 'test', 'resume_test_cases.js
 const DEFAULT_TEST_CASE_PATH = path.join(__dirname, '123.txt');
 const SCORING_RULES_PATH = path.join(__dirname, '..', 'config', 'scoring_rules.json');
 const PARSE_RULES_PATH = path.join(__dirname, '..', 'config', 'parse_rules.json');
+const FEEDBACK_RULES_PATH = path.join(__dirname, '..', 'config', 'feedback_hard_rules.json');
 const SEMANTIC_MAPPINGS_TABLE = 'semantic_mappings';
 const PROXY_BASE = process.env.PROXY_BASE || 'http://127.0.0.1:8000';
 const RAG_BASE = process.env.RAG_BASE || 'http://127.0.0.1:8002';
@@ -65,6 +66,97 @@ async function refreshSemanticCache() {
 // 启动时加载 + 每 60s 自动刷新
 refreshSemanticCache();
 setInterval(refreshSemanticCache, 60000);
+
+// ========== 历史反馈 hard negative 规则 ==========
+var feedbackRulesCache = { version: '', projects: {} };
+var feedbackRulesMtime = 0;
+
+function loadFeedbackRules() {
+    try {
+        var st = fs.statSync(FEEDBACK_RULES_PATH);
+        if (st.mtimeMs === feedbackRulesMtime && feedbackRulesCache) return feedbackRulesCache;
+        var raw = fs.readFileSync(FEEDBACK_RULES_PATH, 'utf8');
+        var parsed = JSON.parse(raw);
+        feedbackRulesCache = parsed || { projects: {} };
+        feedbackRulesMtime = st.mtimeMs;
+        console.log('[feedback_rules] loaded version=' + (feedbackRulesCache.version || 'unknown') + ' projects=' + Object.keys(feedbackRulesCache.projects || {}).length);
+    } catch (e) {
+        if (feedbackRulesMtime === 0) console.error('[feedback_rules] load failed:', e.message);
+        feedbackRulesCache = feedbackRulesCache || { projects: {} };
+    }
+    return feedbackRulesCache;
+}
+
+function textForRuleMatch(ctx) {
+    return [
+        ctx.jdText || '',
+        ctx.resumeText || '',
+        ctx.mainSummary || '',
+        JSON.stringify(ctx.info || {}),
+        JSON.stringify(ctx.prod || {}),
+        JSON.stringify(ctx.func || {})
+    ].join('\n').toLowerCase();
+}
+
+function patternHit(text, pattern) {
+    try { return new RegExp(pattern, 'i').test(text); }
+    catch (e) { return text.indexOf(String(pattern).toLowerCase()) >= 0; }
+}
+
+function applyFeedbackHardRules(projectId, ctx) {
+    var rules = loadFeedbackRules();
+    var projectRules = rules.projects && rules.projects[String(projectId || '')];
+    var result = { hits: [], scoreCap: null, scoreCapReason: '' };
+    if (!projectRules) return result;
+
+    var text = textForRuleMatch(ctx);
+    var candidateText = [
+        ctx.resumeText || '',
+        ctx.mainSummary || '',
+        JSON.stringify(ctx.info || {}),
+        JSON.stringify(ctx.prod || {}),
+        JSON.stringify(ctx.func || {})
+    ].join('\n').toLowerCase();
+    (projectRules.scoreCaps || []).forEach(function(cap) {
+        var hit = false;
+        var evidence = '';
+        if (Array.isArray(cap.patterns)) {
+            for (var i = 0; i < cap.patterns.length; i++) {
+                if (patternHit(text, cap.patterns[i])) { hit = true; evidence = cap.patterns[i]; break; }
+            }
+        }
+        if (!hit && Array.isArray(cap.requireAny) && cap.requireAny.length) {
+            var hasAny = cap.requireAny.some(function(p) { return patternHit(candidateText, p); });
+            if (!hasAny) { hit = true; evidence = '缺少直接证据: ' + cap.requireAny.slice(0, 4).join('/'); }
+        }
+        if (hit) {
+            var maxScore = Number(cap.maxScore || 75);
+            result.hits.push({ projectName: projectRules.projectName || '', name: cap.name || '历史反馈规则', maxScore: maxScore, evidence: evidence });
+            if (result.scoreCap === null || maxScore < result.scoreCap) {
+                result.scoreCap = maxScore;
+                result.scoreCapReason = (cap.name || '命中历史反馈规则') + (evidence ? '（' + evidence + '）' : '');
+            }
+        }
+    });
+    return result;
+}
+
+function applyGenericHighScoreReview(finalScore, prod, func, missingItems) {
+    var hits = [];
+    var cap = null;
+    function add(maxScore, reason) {
+        hits.push({ name: reason, maxScore: maxScore });
+        if (cap === null || maxScore < cap) cap = maxScore;
+    }
+    if (finalScore >= 80) {
+        if (prod && prod.matchLevel && prod.matchLevel !== 'Match') add(75, '高分审查：产品不是精确 Match');
+        if (func && func.matchLevel && func.matchLevel !== 'Match') add(75, '高分审查：职能不是精确 Match');
+        if ((missingItems || []).length >= 3) add(79, '高分审查：关键 Must 缺失较多');
+    }
+    return { hits: hits, scoreCap: cap, scoreCapReason: hits.map(function(h) { return h.name; }).join('；') };
+}
+
+loadFeedbackRules();
 
 // ========== Helper: call vLLM chat/completions and stream back Ollama-style generate chunks ==========
 function streamChatCompletion(messages, options, res) {
@@ -304,6 +396,33 @@ const server = http.createServer((req, res) => {
         } catch (e) {
             res.writeHead(500, { 'Content-Type': 'text/plain' });
             return res.end('Error reading monitor.html');
+        }
+    }
+
+    // ========== 静态资源: style.css / fonts/* ==========
+    if (req.method === 'GET' && (req.url === '/style.css' || req.url.startsWith('/fonts/'))) {
+        try {
+            // 防穿越
+            var safe = req.url.replace(/\?.*$/, '');
+            if (safe.indexOf('..') !== -1) {
+                res.writeHead(400); return res.end('bad path');
+            }
+            var filePath = path.join(__dirname, safe);
+            var data = fs.readFileSync(filePath);
+            var ext = path.extname(filePath).toLowerCase();
+            var mime = ext === '.css' ? 'text/css; charset=utf-8'
+                : ext === '.ttf' ? 'font/ttf'
+                : ext === '.woff' ? 'font/woff'
+                : ext === '.woff2' ? 'font/woff2'
+                : 'application/octet-stream';
+            res.writeHead(200, {
+                'Content-Type': mime,
+                'Cache-Control': 'public, max-age=3600'
+            });
+            return res.end(data);
+        } catch (e) {
+            res.writeHead(404, { 'Content-Type': 'text/plain' });
+            return res.end('not found');
         }
     }
 
@@ -1085,7 +1204,7 @@ const server = http.createServer((req, res) => {
         req.on('data', chunk => body += chunk);
         req.on('end', () => {
             try {
-                const { jdText, resumeText, rules, targetCompanies, thinking, temperature, max_tokens } = JSON.parse(body);
+                const { jdText, resumeText, resumeInfo, rules, targetCompanies, thinking, temperature, max_tokens } = JSON.parse(body);
                 if (!jdText || !resumeText) {
                     res.writeHead(400, { 'Content-Type': 'application/json' });
                     return res.end(JSON.stringify({ error: 'jdText 和 resumeText 不能为空' }));
@@ -1182,6 +1301,22 @@ const server = http.createServer((req, res) => {
                     '\n评分：主线职能完全匹配=20分；相邻职能=10分；次要参与=5分；边缘/无关=0分\n' +
                     '输出JSON（reasoning限20字）：{"functionScore":分,"matchLevel":"Match/Partial/Mismatch","reasoning":"简短依据"}';
 
+                const SYS23_BASE = '你同时负责产品匹配和职能匹配判断。必须分别独立判断两个维度，输出紧凑JSON，不要额外文字。\n\n' +
+                    '【产品方向边界】\n' +
+                    '- 同一大方向（汽车域内）：三电/电驱/电控/电源/车载电子；机器人域：本体/控制器/伺服/减速器；半导体域：前道/后道/封测\n' +
+                    '- 不同方向（必判 Mismatch）：底盘≠三电、自动驾驶≠通用软件、汽车电子≠消费电子、工业电源≠车载电源\n' +
+                    '- 仅提及产品名而无对应工作内容 → 视为不匹配；目标公司+职位完全对应时可适度放宽推理\n' +
+                    '- 禁止仅靠关键词判定匹配；可结合公司业务/客户/供应商合理推断，但不得超出合理范围\n' +
+                    '产品评分：产品主线+有工作内容+行业匹配=20；产品+工作内容+行业不匹配=10；行业匹配+仅提及=5；不匹配=0。多产品扣分：1条不扣；2条-5；≥3条-10。连续性：近1年主线不扣；新切入-5；跨域-10。\n\n' +
+                    '【职能分类边界（跨大类必判 Mismatch）】\n' +
+                    '- 研发类：软件/硬件/系统/测试/仿真/算法/机械结构\n' +
+                    '- To C 营销类：区域销售/渠道管理/产品规划/产品营销/用户运营\n' +
+                    '- 职能类：HR/财务/行政（单独分类，不与研发、营销混淆）\n' +
+                    '- 研发内部细分错配（如硬件≠软件、测试≠算法）最高计 10 分（Partial）\n' +
+                    '职能评分：主线职能完全匹配=20；相邻职能=10；次要参与=5；边缘/无关=0。\n\n' +
+                    '【主线规则】非主线经历（篇幅<50% 或非核心职责或近 3 年时长<60%）最高计 10 分；边缘经历（占比<20% 或辅助角色）计 0 分。\n' +
+                    '输出格式：{"product":{"productScore":分,"matchLevel":"Match/Partial/Mismatch","reasoning":"20字内依据","multiProductDeduct":扣分,"continuityDeduct":扣分},"function":{"functionScore":分,"matchLevel":"Match/Partial/Mismatch","reasoning":"20字内依据"}}';
+
                 // Step 4: 逐项对比JD要求与候选人信息
                 const SYS4 = '你是简历评估助手。下面给你JD的每条硬性要求和候选人的对应信息，请逐条对比判断是否满足。\n\n' +
                     '规则：\n' +
@@ -1208,29 +1343,28 @@ const server = http.createServer((req, res) => {
                     if (semanticCache.product) SYS2 += '\n\n【产品名对照表（JD产品名 → 别名/同义词）】\n' + semanticCache.product;
                     var SYS3 = SYS3_BASE;
                     if (semanticCache.function) SYS3 += '\n\n【职能对照表（JD职能名 → 相邻职能）】\n' + semanticCache.function;
+                    var SYS23 = SYS23_BASE;
+                    if (semanticCache.product) SYS23 += '\n\n【产品名对照表（JD产品名 → 别名/同义词）】\n' + semanticCache.product;
+                    if (semanticCache.function) SYS23 += '\n\n【职能对照表（JD职能名 → 相邻职能）】\n' + semanticCache.function;
                     sendEvent('step', { step: 0, name: '加载语义对照表', status: 'done' });
 
                     // Round 1
                     sendEvent('step', { step: 1, name: '简历信息提取', status: 'running' });
-                    const r1 = await callModelNonStream(SYS1, '提取简历信息：\n\n' + resumeText, 600);
-                    const info = extractJSON(r1);
-                    sendEvent('step', { step: 1, name: '简历信息提取', status: 'done', result: info });
+                    const info = (resumeInfo && typeof resumeInfo === 'object') ? resumeInfo : extractJSON(await callModelNonStream(SYS1, '提取简历信息：\n\n' + resumeText, 600));
+                    sendEvent('step', { step: 1, name: '简历信息提取', status: 'done', result: info, cached: !!(resumeInfo && typeof resumeInfo === 'object') });
 
-                    // Round 2
+                    // Round 2 + 3
                     sendEvent('step', { step: 2, name: '产品匹配判断', status: 'running' });
+                    sendEvent('step', { step: 3, name: '职能匹配判断', status: 'running' });
                     var jdDuty = (jdText.match(/工作职责[：:]\s*([\s\S]*?)(?=\n\S|原始要求|【|$)/) || [])[1] || '';
                     var jdRawReq = (jdText.match(/原始要求[：:]\s*([\s\S]*?)(?=\n\S|【|$)/) || [])[1] || '';
                     var otherProds = (info?.otherProducts || []).join('、');
-                    const r2Input = 'JD产品：' + (jdText.match(/产品[：:]\s*(.+)/)?.[1] || '未知') + '\nJD行业：' + (jdText.match(/行业[：:]\s*(.+)/)?.[1] || '未知') + '\nJD目标公司：' + (targetCompanies || '无') + '\nJD工作职责：' + (jdDuty || '无') + '\nJD原始要求：' + (jdRawReq || '无') + '\n\n【候选人提取信息】\n行业=' + (info?.industry || '') + '\n主线产品=' + (info?.mainProduct || '') + '\n工作内容=' + (info?.mainProductDetail || '') + '\n其他产品=' + (otherProds || '无') + '\n最近公司=' + (info?.latestCompany || '') + '\n最近职位=' + (info?.latestPosition || '') + '\n\n【候选人原始简历（参考，以提取信息为准）】\n' + (resumeText || '').substring(0, 2000);
-                    const r2 = await callModelNonStream(SYS2, r2Input, 360);
-                    const prod = extractJSON(r2);
+                    const r23Input = '【JD信息】\nJD产品：' + (jdText.match(/产品[：:]\s*(.+)/)?.[1] || '未知') + '\nJD行业：' + (jdText.match(/行业[：:]\s*(.+)/)?.[1] || '未知') + '\nJD职位：' + (jdText.match(/职位名称[：:]\s*(.+)/)?.[1] || '未知') + '\nJD目标公司：' + (targetCompanies || '无') + '\nJD工作职责：' + (jdDuty || '无') + '\nJD原始要求：' + (jdRawReq || '无') + '\n\n【候选人提取信息】\n行业=' + (info?.industry || '') + '\n主线产品=' + (info?.mainProduct || '') + '\n产品工作内容=' + (info?.mainProductDetail || '') + '\n其他产品=' + (otherProds || '无') + '\n职能=' + (info?.mainFunction || '') + '\n职能内容=' + (info?.mainFunctionDetail || '') + '\n最近公司=' + (info?.latestCompany || '') + '\n最近职位=' + (info?.latestPosition || '') + '\n\n【候选人原始简历（参考，以提取信息为准）】\n' + (resumeText || '').substring(0, 2000);
+                    const r23 = await callModelNonStream(SYS23, r23Input, 560);
+                    const combined23 = extractJSON(r23) || {};
+                    const prod = (combined23.product && typeof combined23.product === 'object') ? combined23.product : (combined23.productScore !== undefined ? combined23 : {});
+                    const func = (combined23.function && typeof combined23.function === 'object') ? combined23.function : (combined23.functionScore !== undefined ? combined23 : {});
                     sendEvent('step', { step: 2, name: '产品匹配判断', status: 'done', result: prod });
-
-                    // Round 3
-                    sendEvent('step', { step: 3, name: '职能匹配判断', status: 'running' });
-                    const r3Input = 'JD职位：' + (jdText.match(/职位名称[：:]\s*(.+)/)?.[1] || '未知') + '\nJD职责：' + (jdText.match(/工作职责[：:]\s*(.+)/)?.[1] || '未知') + '\n\n【候选人提取信息】\n职能=' + (info?.mainFunction || '') + '\n职能内容=' + (info?.mainFunctionDetail || '') + '\n职位=' + (info?.latestPosition || '') + '\n\n【候选人原始简历（参考，以提取信息为准）】\n' + (resumeText || '').substring(0, 2000);
-                    const r3 = await callModelNonStream(SYS3, r3Input, 360);
-                    const func = extractJSON(r3);
                     sendEvent('step', { step: 3, name: '职能匹配判断', status: 'done', result: func });
 
                     // Round 4 - 逐项对比JD要求与候选人信息
@@ -2169,7 +2303,7 @@ const server = http.createServer((req, res) => {
         req.on('data', chunk => body += chunk);
         req.on('end', () => {
             try {
-                const { jdText, resumeText, rules, targetCompanies, thinking, temperature, max_tokens } = JSON.parse(body);
+                const { jdText, resumeText, rules, targetCompanies, thinking, temperature, max_tokens, r1Result, projectId } = JSON.parse(body);
                 if (!jdText || !resumeText) {
                     res.writeHead(400, { 'Content-Type': 'application/json' });
                     return res.end(JSON.stringify({ error: 'jdText 和 resumeText 不能为空' }));
@@ -2331,15 +2465,25 @@ const server = http.createServer((req, res) => {
 
                     // === R1: 简历抽取（带 experiences）===
                     sendEvent('step', { step: 1, name: '简历信息提取', status: 'running' });
-                    const r1 = await callModelNonStream(SYS1, '提取简历信息：\n\n' + resumeText, 800);
-                    const info = extractJSON(r1) || {};
+                    var r1StartTs = Date.now();
+                    var info, r1Source;
+                    if (r1Result && typeof r1Result === 'object') {
+                        // 旁路: 用预先计算好的 R1 结果, 跳过 LLM 调用
+                        info = r1Result;
+                        r1Source = 'cached';
+                    } else {
+                        const r1 = await callModelNonStream(SYS1, '提取简历信息：\n\n' + resumeText, 800);
+                        info = extractJSON(r1) || {};
+                        r1Source = 'live';
+                    }
+                    var r1ElapsedMs = Date.now() - r1StartTs;
 
                     // === JS enrich：算 is_main / desc_len / months ===
                     info.experiences = enrichExperiences(info.experiences || []);
                     var mainExps = (info.experiences || []).filter(function(e) { return e.is_main; });
                     var hasMainLine = mainExps.length > 0;
-                    console.log('[layered] experiences=' + (info.experiences||[]).length + ' main=' + mainExps.length);
-                    sendEvent('step', { step: 1, name: '简历信息提取', status: 'done', result: info });
+                    console.log('[layered] r1=' + r1Source + ' (' + r1ElapsedMs + 'ms) experiences=' + (info.experiences||[]).length + ' main=' + mainExps.length);
+                    sendEvent('step', { step: 1, name: '简历信息提取', status: 'done', result: info, source: r1Source, elapsedMs: r1ElapsedMs });
 
                     // 主线摘要供 R2/R3 引用
                     var mainSummary = mainExps.length ? mainExps.map(function(e) {
@@ -2601,6 +2745,33 @@ const server = http.createServer((req, res) => {
                         }
                     }
 
+                    var feedbackRuleReview = applyFeedbackHardRules(projectId, {
+                        jdText: jdText,
+                        resumeText: resumeText,
+                        info: info,
+                        prod: prod,
+                        func: func,
+                        mainSummary: mainSummary
+                    });
+                    var genericHighScoreReview = applyGenericHighScoreReview(finalScore, prod, func, missingItems);
+                    var feedbackRuleHits = [];
+                    if (feedbackRuleReview.hits && feedbackRuleReview.hits.length) feedbackRuleHits = feedbackRuleHits.concat(feedbackRuleReview.hits);
+                    if (genericHighScoreReview.hits && genericHighScoreReview.hits.length) feedbackRuleHits = feedbackRuleHits.concat(genericHighScoreReview.hits);
+                    var scoreCap = null;
+                    var scoreCapReason = '';
+                    [feedbackRuleReview, genericHighScoreReview].forEach(function(r) {
+                        if (r && r.scoreCap !== null && r.scoreCap !== undefined) {
+                            if (scoreCap === null || r.scoreCap < scoreCap) {
+                                scoreCap = r.scoreCap;
+                                scoreCapReason = r.scoreCapReason || '';
+                            }
+                        }
+                    });
+                    if (scoreCap !== null && finalScore > scoreCap) {
+                        reasons.push('命中历史反馈/高分审查规则：' + scoreCapReason + '，最终分封顶' + scoreCap + '分（原' + Math.round(finalScore) + '分）');
+                        finalScore = scoreCap;
+                    }
+
                     finalScore = Math.max(0, Math.min(100, finalScore));
                     var overallRecommendation = '不需要联系';
                     if (finalScore >= 80) overallRecommendation = '强烈推荐';
@@ -2627,6 +2798,9 @@ const server = http.createServer((req, res) => {
                             items: items,
                             mainLineCount: mainExps.length,
                             experiencesCount: (info.experiences || []).length,
+                            feedbackRuleHits: feedbackRuleHits,
+                            scoreCap: scoreCap,
+                            scoreCapReason: scoreCapReason,
                             layer0Detail: { product: prodPct, function: funcPct, rank: rankPct, industry: industryPct }
                         }
                     };
@@ -2635,7 +2809,10 @@ const server = http.createServer((req, res) => {
                     var cleanResult = {
                         finalScore: final.finalScore,
                         reasons: final.reasons,
-                        overallRecommendation: final.overallRecommendation
+                        overallRecommendation: final.overallRecommendation,
+                        feedbackRuleHits: feedbackRuleHits,
+                        scoreCap: scoreCap,
+                        scoreCapReason: scoreCapReason
                     };
                     sendEvent('done', { finalScore: cleanResult });
                     res.end();
