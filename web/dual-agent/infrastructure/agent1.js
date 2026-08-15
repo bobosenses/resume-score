@@ -76,22 +76,22 @@ function normalizeProfile(value, experiences, kbContext) {
             (kbContext && kbContext.products || []).forEach(function(item) { productIds.add(String(item.id)); });
             (kbContext && kbContext.functions || []).forEach(function(item) { functionIds.add(String(item.id)); });
             var description = experience.description || '';
-            function groundedCandidates(items) {
+            function groundedCandidates(items, sourceDescription) {
                 return (items || []).filter(function(item) {
                     return item && item.node_id && profileEvidence(item).length;
                 }).map(function(item) {
                     return {
                         node_id: item.node_id,
                         status: 'exact_l2',
-                        evidence: profileEvidence(item),
+                        evidence: [sourceDescription || profileEvidence(item)[0]],
                         reason: '',
                     };
                 });
             }
             var productMatches = Array.isArray(found.products) && found.products.length
-                ? found.products : groundedCandidates(parseJson(experience.candidate_products, []));
+                ? found.products : groundedCandidates(parseJson(experience.candidate_products, []), description);
             var functionMatches = Array.isArray(found.functions) && found.functions.length
-                ? found.functions : groundedCandidates(parseJson(experience.candidate_functions, []));
+                ? found.functions : groundedCandidates(parseJson(experience.candidate_functions, []), description);
             function groundedStatus(candidate, allowed) {
                 var evidence = expandEvidence(candidate && candidate.evidence, description);
                 var status = allowed.includes(candidate && candidate.status) ? candidate.status : 'unknown';

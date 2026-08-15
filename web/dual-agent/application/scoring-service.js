@@ -10,7 +10,7 @@ const { buildKbContext, ids } = require('../infrastructure/kb-context');
 const { evaluateJobHop } = require('../domain/job-hop');
 
 const AGENT1_MAX_CONCURRENCY = Math.max(1, Number(process.env.DUAL_AGENT1_MAX_CONCURRENCY || 2));
-const AGENT1_PROFILE_KEY = process.env.DUAL_AGENT1_PROFILE_VERSION || 'career-profile-agent1-v5';
+const AGENT1_PROFILE_KEY = process.env.DUAL_AGENT1_PROFILE_VERSION || 'career-profile-agent1-v6';
 var agent1Active = 0;
 var agent1Queue = [];
 
