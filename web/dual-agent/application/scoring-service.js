@@ -10,7 +10,7 @@ const { buildKbContext, ids } = require('../infrastructure/kb-context');
 const { evaluateJobHop } = require('../domain/job-hop');
 
 const AGENT1_MAX_CONCURRENCY = Math.max(1, Number(process.env.DUAL_AGENT1_MAX_CONCURRENCY || 2));
-const AGENT1_PROFILE_KEY = process.env.DUAL_AGENT1_PROFILE_VERSION || 'career-profile-agent1-v2';
+const AGENT1_PROFILE_KEY = process.env.DUAL_AGENT1_PROFILE_VERSION || 'career-profile-agent1-v3';
 var agent1Active = 0;
 var agent1Queue = [];
 
@@ -63,11 +63,19 @@ function prepareExperiences(profile, acceptedProducts, acceptedFunctions) {
         var products = (experience.products || []).map(function(item) {
             return { node_id: item.node_id || item.nodeId, name: item.name || '' };
         }).filter(function(item) { return item.node_id; });
+        var productIds = new Set(products.map(function(item) { return String(item.node_id); }));
+        (acceptedProducts || []).forEach(function(item) {
+            if (!productIds.has(String(item.id))) products.push({ node_id: item.id, name: item.name || '' });
+        });
         var description = text((experience.evidence || []).map(function(item) { return item.text || item; }).join('\n'), 4000);
         var searchable = text([experience.position, description].join('\n'), 5000).toLowerCase();
         var functions = (experience.functions || []).map(function(item) {
             return { node_id: item.node_id || item.nodeId, name: item.name || '' };
         }).filter(function(item) { return item.node_id; });
+        var functionIds = new Set(functions.map(function(item) { return String(item.node_id); }));
+        (acceptedFunctions || []).forEach(function(item) {
+            if (!functionIds.has(String(item.id))) functions.push({ node_id: item.id, name: item.name || '' });
+        });
         var evidence = (experience.evidence || []).map(function(item) { return item.text || item; }).filter(Boolean);
         var productsTrim = products.slice(0, 6);
         var functionsTrim = functions.slice(0, 6);
@@ -386,7 +394,7 @@ async function scoreCareerProfileRequest(pool, input) {
         acceptedFunctions = functionRows;
     }
     var kbContext = await buildKbContext(pool, config, acceptedProducts, acceptedFunctions);
-    var experiences = prepareExperiences(profile);
+        var experiences = prepareExperiences(profile, acceptedProducts, acceptedFunctions);
     if (!experiences.length) throw new Error('Career Profile没有工作经历');
     experiences = await rerankCandidates(experiences);
     var maps = await knowledgeMaps(pool, experiences);
@@ -423,7 +431,7 @@ async function scoreCareerProfileRequest(pool, input) {
             rawAgent1 = { experiences: [], unknowns: ['Agent1调用失败：' + error.message] };
         }
     }
-    var agent1 = normalizeProfile(rawAgent1, experiences);
+        var agent1 = normalizeProfile(rawAgent1, experiences, kbContext);
     agent1.status = agent1Status;
     if (agent1Error) agent1.error = agent1Error;
     applyIndustryEvidence(profile, agent1, kbContext);

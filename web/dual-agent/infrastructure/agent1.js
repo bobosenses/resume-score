@@ -39,7 +39,7 @@ function normalizeMatches(values, validStatuses, allowedIds, expander) {
     }).slice(0, 5) : [];
 }
 
-function normalizeProfile(value, experiences) {
+function normalizeProfile(value, experiences, kbContext) {
     value = value && typeof value === 'object' ? value : {};
     var source = new Map((experiences || []).map(function(item) { return [item.rank, item]; }));
     var results = Array.isArray(value.experiences) ? value.experiences : [];
@@ -67,6 +67,8 @@ function normalizeProfile(value, experiences) {
                 .map(function(item) { return String(item.node_id || ''); }));
             var functionIds = new Set((parseJson(experience.candidate_functions, []) || [])
                 .map(function(item) { return String(item.node_id || ''); }));
+            (kbContext && kbContext.products || []).forEach(function(item) { productIds.add(String(item.id)); });
+            (kbContext && kbContext.functions || []).forEach(function(item) { functionIds.add(String(item.id)); });
             var description = experience.description || '';
             function groundedStatus(candidate, allowed) {
                 var evidence = expandEvidence(candidate && candidate.evidence, description);
