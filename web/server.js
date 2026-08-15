@@ -3,6 +3,15 @@ const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
 const mysql = require('mysql2/promise');
+const { applyBroadSemiconductorCorrection, buildIndexedResumeText, createSemaphore, hydrateIndexedResumeInfo, industryMatchPct } = require('./scoring_helpers');
+const { createScoringRequestLogger, closeScoringRequestLogger } = require('./scoring_request_logger');
+const { createGpuScheduler } = require('./gpu_scheduler');
+const { scoreCareerProfileRequest } = require('./dual-agent/application/scoring-service');
+const { createCareerProfileGenerator } = require('./dual-agent/application/generation-service');
+const DEFAULT_DUAL_AGENT_CONFIG = require('../config/jd_ai_product_manager_v1.json');
+const DUAL_AGENT_CANARY_MODE = String(process.env.DUAL_AGENT_CANARY_MODE || 'off').toLowerCase();
+const DUAL_AGENT_CANARY_PROJECT_IDS = new Set(String(process.env.DUAL_AGENT_CANARY_PROJECT_IDS || '')
+    .split(/[,\s]+/).map(function(value) { return value.trim(); }).filter(Boolean));
 
 const MODEL = process.env.VLLM_MODEL || '/root/vLLM/models/Qwen3-8B-AWQ';
 const VLLM_BASE = process.env.VLLM_BASE || 'http://127.0.0.1:8000';
@@ -16,9 +25,511 @@ const DEFAULT_TEST_CASE_PATH = path.join(__dirname, '123.txt');
 const SCORING_RULES_PATH = path.join(__dirname, '..', 'config', 'scoring_rules.json');
 const PARSE_RULES_PATH = path.join(__dirname, '..', 'config', 'parse_rules.json');
 const FEEDBACK_RULES_PATH = path.join(__dirname, '..', 'config', 'feedback_hard_rules.json');
+const MAIN_PIPELINE_RULES_PATH = path.join(__dirname, '..', 'config', 'main_scoring_pipeline.json');
+const PROMPT_RULES_PATH = path.join(__dirname, '..', 'config', 'prompt_rules.json');
+const VLLM_LOG_PATH = process.env.VLLM_LOG_PATH || '/root/vLLM/logs/vllm-r1.log';
 const SEMANTIC_MAPPINGS_TABLE = 'semantic_mappings';
 const PROXY_BASE = process.env.PROXY_BASE || 'http://127.0.0.1:8000';
 const RAG_BASE = process.env.RAG_BASE || 'http://127.0.0.1:8002';
+const R1_CACHE_PROMPT_VERSION = process.env.R1_CACHE_PROMPT_VERSION || 'r1-v20260626-local-asc';
+const DIRECT_VLLM_MAX_CONCURRENCY_ENV = parseInt(process.env.DIRECT_VLLM_MAX_CONCURRENCY || '30', 10);
+const DIRECT_VLLM_MAX_CONCURRENCY = Number.isFinite(DIRECT_VLLM_MAX_CONCURRENCY_ENV) ? Math.max(1, DIRECT_VLLM_MAX_CONCURRENCY_ENV) : 30;
+const AGENT_HEALTH_URL = process.env.AGENT_HEALTH_URL || 'http://127.0.0.1:3200/api/health';
+const AGENT_LOAD_POLL_MS = Math.max(500, parseInt(process.env.AGENT_LOAD_POLL_MS || '2000', 10) || 2000);
+const GPU_SCHEDULER_ENABLED = String(process.env.GPU_SCHEDULER_ENABLED || 'true').toLowerCase() !== 'false';
+const directVllmSemaphore = createSemaphore(DIRECT_VLLM_MAX_CONCURRENCY);
+const gpuScheduler = createGpuScheduler({
+    enabled: GPU_SCHEDULER_ENABLED,
+    normalMax: DIRECT_VLLM_MAX_CONCURRENCY,
+    activeMax: parseInt(process.env.AGENT_ACTIVE_SCORING_CONCURRENCY || '20', 10),
+    busyMax: parseInt(process.env.AGENT_BUSY_SCORING_CONCURRENCY || '16', 10),
+    queuedMax: parseInt(process.env.AGENT_QUEUED_SCORING_CONCURRENCY || '8', 10),
+    criticalMax: parseInt(process.env.AGENT_CRITICAL_SCORING_CONCURRENCY || '4', 10),
+    hysteresisMs: parseInt(process.env.GPU_SCHEDULER_HYSTERESIS_MS || '30000', 10),
+    recoveryIntervalMs: parseInt(process.env.GPU_SCHEDULER_RECOVERY_INTERVAL_MS || '15000', 10),
+    recoveryStep: parseInt(process.env.GPU_SCHEDULER_RECOVERY_STEP || '4', 10),
+});
+const scoringConcurrencyState = {
+    agentActive: 0,
+    agentQueued: 0,
+    agentMetrics: {},
+    lastHealthError: null,
+};
+const instrumentScoringRequest = createScoringRequestLogger();
+const R1_INDEXED_PROMPT_SUFFIX = '\n\n【经历原文定位模式】\n输入简历每行带有[n]行号。experiences中不要生成description原文，改为输出descriptionLineRange:[startLine,endLine]，范围必须覆盖该段公司的职位、时间和完整职责，且不得包含下一段工作经历。company/title必须能在输入原文中找到。其他字段保持不变。';
+
+async function refreshScoringConcurrency() {
+    try {
+        var response = await fetch(AGENT_HEALTH_URL, {
+            signal: AbortSignal.timeout(Math.min(AGENT_LOAD_POLL_MS, 1500))
+        });
+        if (!response.ok) throw new Error('Agent health status ' + response.status);
+        var health = await response.json();
+        var model = health.model_execution || {};
+        scoringConcurrencyState.agentActive = Number(model.active || 0);
+        scoringConcurrencyState.agentQueued = Number(model.queued || 0);
+        scoringConcurrencyState.agentMetrics = model;
+        scoringConcurrencyState.lastHealthError = null;
+        var before = directVllmSemaphore.stats().max;
+        var schedulerState = gpuScheduler.update(model);
+        if (schedulerState.currentMax !== before) {
+            directVllmSemaphore.setMax(schedulerState.currentMax);
+            console.log('[gpu-scheduler] pressure=' + schedulerState.pressure
+                + ' scoring=' + before + '->' + schedulerState.currentMax
+                + ' active=' + scoringConcurrencyState.agentActive
+                + ' queued=' + scoringConcurrencyState.agentQueued
+                + ' arrivals10s=' + Number(model.arrivals_10s || 0)
+                + ' oldestQueueMs=' + Number(model.oldest_queue_ms || 0)
+                + ' p95Ms5m=' + Number(model.p95_ms_5m || 0)
+                + ' timeouts5m=' + Number(model.timeouts_5m || 0));
+        }
+    } catch (error) {
+        scoringConcurrencyState.lastHealthError = String(error.message || error);
+    }
+}
+
+setInterval(refreshScoringConcurrency, AGENT_LOAD_POLL_MS).unref();
+refreshScoringConcurrency();
+
+function indexedR1SystemPrompt(basePrompt) {
+    return String(basePrompt || '')
+        .replace('description 该段工作描述(简历原文摘录，120字内，包含职责动词如"负责/主导/参与"等)', 'descriptionLineRange 该段经历在带行号原文中的闭区间[startLine,endLine]')
+        .replace('"description":""', '"descriptionLineRange":[0,0]')
+        + R1_INDEXED_PROMPT_SUFFIX;
+}
+
+function indexedR1UserPrompt(resumeText) {
+    return '按行号提取简历信息：\n\n' + buildIndexedResumeText(resumeText, 8000).indexedText;
+}
+
+function finalizeIndexedR1(info, resumeText) {
+    return hydrateIndexedResumeInfo(info || {}, resumeText);
+}
+const RANK_LEVELS_OVERVIEW = [
+    { level: 1, names: ['初级', '初级工程师', '助理工程师', 'Junior'], note: '入门/助理级' },
+    { level: 2, names: ['工程师', 'Engineer'], note: '独立贡献者基础档' },
+    { level: 3, names: ['高级工程师', 'Senior Engineer'], note: '高级工程师档' },
+    { level: 4, names: ['资深工程师', 'Staff Engineer', '主管', 'Team Lead'], note: '资深/一线负责人' },
+    { level: 5, names: ['专家', '经理', 'Manager'], note: '专家/经理档' },
+    { level: 6, names: ['高级经理', 'Senior Manager', '副总监'], note: '高级经理/副总监档' },
+    { level: 7, names: ['总监', 'Director'], note: '总监档' },
+    { level: 8, names: ['高级总监', '总经理', 'GM'], note: '高级总监/总经理档' },
+    { level: 9, names: ['副总裁', 'VP'], note: 'VP档' },
+    { level: 10, names: ['总裁', 'President'], note: '最高管理层' },
+];
+
+const SCORE_LAYERED_R1_PROMPT_DEFAULT = '你是简历信息提取专家。输出紧凑JSON（无空格无换行），不要额外文字。\n\n' +
+    '提取要点：\n' +
+    '- 行业：从公司业务/产品领域推断\n' +
+    '- mainProduct：最近工作核心产品名，20字内\n' +
+    '- mainProductDetail：1句话描述产品做什么，50字内\n' +
+    '- mainFunction：核心职能方向（非Title），15字内\n' +
+    '- mainFunctionDetail：职能内容+技术栈，50字内\n' +
+    '- otherProducts：历史其他产品，最多5个\n' +
+    '- experiences：按时间倒序的工作经历数组，最多5段，每段含：\n' +
+    '  · company公司名、title职位\n' +
+    '  · start/end 起止时间(YYYY-MM 格式；end为"至今"也可)\n' +
+    '  · description 该段工作描述(简历原文摘录，120字内，包含职责动词如"负责/主导/参与"等)\n' +
+    '- 无法确定填"未知"\n\n' +
+    'JSON格式：{"industry":"","mainProduct":"","mainProductDetail":"","otherProducts":[],"mainFunction":"","mainFunctionDetail":"","totalYears":0,"age":0,"latestCompany":"","latestPosition":"","education":"","school":"","jobCount":0,"avgTenure":0,"hasGap":false,"spcMention":false,"workLocation":"","willingToRelocate":false,"experiences":[{"company":"","title":"","start":"","end":"","description":""}]}';
+
+const SCORE_LAYERED_R2_PROMPT_DEFAULT = '你是产品匹配判断专家。\n' +
+    '【产品方向边界】\n' +
+    '- 同一大方向：三电/电驱/电控/电源/车载电子；机器人：本体/控制器/伺服/减速器；半导体：前道/后道/封测\n' +
+    '- JD产品仅为宽泛父类（如半导体芯片/芯片/集成电路）时，DRAM/NVM/MEMS/SiC/GaN/量子芯片等具体器件不得仅因名称不同判different；应结合PIE/工艺整合/良率职责判exact或adjacent，6/8寸、前后道等差异写入missingMustHave\n' +
+    '- 不同方向（必判 Mismatch）：底盘≠三电、自动驾驶≠通用软件、汽车电子≠消费电子、工业电源≠车载电源\n' +
+    '- 细分产品必须严格区分：感知≠规划/控制，耳鼻喉≠口腔，高速接口≠低速MCU外设，湿法/WET≠纯光刻，12寸≠8寸/6寸，EMB夹紧力估计≠一般制动/底盘算法\n' +
+    '- 仅提及产品名无对应工作内容 → 不匹配；目标公司+职位完全对应可适度放宽\n' +
+    '【主线规则】非主线经历（is_main=false）最高 10 分；边缘经历计 0 分\n' +
+    '【对照表使用】候选人产品名可能与 JD 不同，参考下方对照表\n' +
+    '【关系字段】relation只能是 exact/adjacent/broad_only/different/unknown：exact=同一细分产品且有主线证据；adjacent=相邻细分但非同一对象；broad_only=只有大行业/大方向相同；different=核心对象不同；unknown=证据不足。JD明确必须项缺少直接证据时写入missingMustHave。\n' +
+    '\n评分：产品主线+工作内容+行业匹配=20；产品+内容不匹配=10；仅提及=5；不匹配=0\n' +
+    '多产品：1条不扣；2条-5；≥3条-10。连续性：近1年主线不扣；新切入-5；跨域-10\n' +
+    '输出JSON（reasoning限20字）：{"productScore":分,"matchLevel":"Match/Partial/Mismatch","relation":"exact/adjacent/broad_only/different/unknown","mismatchType":"none/product_boundary/missing_must_have/insufficient_evidence/non_mainline","missingMustHave":[],"evidence":"简短证据","reasoning":"简短依据","multiProductDeduct":扣分,"continuityDeduct":扣分}';
+
+const SCORE_LAYERED_R3_PROMPT_DEFAULT = '你是职能匹配判断专家。\n' +
+    '【职能分类边界（跨大类必判 Mismatch）】\n' +
+    '- 研发类：软件/硬件/系统/测试/仿真/算法/机械结构\n' +
+    '- To C 营销类：区域销售/渠道管理/产品规划/产品营销/用户运营\n' +
+    '- 职能类：HR/财务/行政（不与研发、营销混淆）\n' +
+    '- 研发内部错配（硬件≠软件、测试≠算法）最高 10 分\n' +
+    '- 职能细分必须严格区分：设备维护≠工艺开发，项目管理/成本管理≠性能开发，应用策略≠AUTOSAR底层/集成，产品规划/区域销售≠产品营销总监\n' +
+    '【主线规则】非主线经历不得标 Match，最高 10 分\n' +
+    '【对照表使用】参考下方对照表判断相邻职能\n' +
+    '【关系字段】relation只能是 exact/adjacent/broad_only/different/unknown：exact=同一职能且主线；adjacent=相邻职能；broad_only=仅同大类；different=核心职责不同；unknown=证据不足。JD明确必须项缺少直接证据时写入missingMustHave。\n' +
+    '\n评分：主线职能完全匹配=20；相邻=10；次要参与=5；边缘=0\n' +
+    '输出JSON（reasoning限20字）：{"functionScore":分,"matchLevel":"Match/Partial/Mismatch","relation":"exact/adjacent/broad_only/different/unknown","mismatchType":"none/function_boundary/missing_must_have/insufficient_evidence/non_mainline","missingMustHave":[],"evidence":"简短证据","reasoning":"简短依据"}';
+function defaultMainPipelineRules() {
+    return {
+        version: 'main-pipeline-v1',
+        enabled: true,
+        updated_at: '',
+        layer0: {
+            threshold: 70,
+            borderlinePartialThreshold: 50,
+            mismatchScore: 30,
+            weights: { product: 1, function: 1, rank: 1, industry: 1 },
+            rankUnknownPct: 0,
+            rankOneLevelBelowPct: 50
+        },
+        gate: { mustMismatchBelowPct: 30, partialBelowPct: 60, partialCap: 59, mismatchCap: 30 },
+        experience: {
+            underGapSoftYears: 1,
+            underGapSevereYears: 3,
+            minorPenalty: 3,
+            underPenalty: 10,
+            severeUnderPenalty: 20,
+            overMaxEnabled: false,
+            overMaxSoftYears: 1,
+            overMaxPenalty: 5
+        },
+        missingItems: { deductEach: 3, capAtLeastOne: 95, capAtLeastThree: 79 },
+        layer1: { requireExperience: true, requireAge: true, requireEducation: true, requireRank: true, skipBonusWhenFailed: true },
+        bonus: {
+            targetCompanyWithList: 20,
+            targetCompanyWithoutList: 10,
+            preferAll: 10,
+            preferPartial: 5,
+            stable: 5,
+            normalStability: 2,
+            productFunctionBothMatch: 5,
+            locationMatch: 5
+        },
+        recommendation: [
+            { min: 80, label: '强烈推荐' },
+            { min: 60, label: '推荐' },
+            { min: 50, label: '需电话确认' },
+            { min: 40, label: '需人工查看' },
+            { min: 20, label: '不建议联系' },
+            { min: 0, label: '不需要联系' }
+        ]
+    };
+}
+
+function mergeMainPipelineRules(base, override) {
+    if (!override || typeof override !== 'object') return base;
+    var out = JSON.parse(JSON.stringify(base));
+    function num(section, key, min, max) {
+        if (override[section] && typeof override[section][key] === 'number' && isFinite(override[section][key])) {
+            out[section][key] = Math.max(min, Math.min(max, override[section][key]));
+        }
+    }
+    function bool(section, key) {
+        if (override[section] && typeof override[section][key] === 'boolean') out[section][key] = override[section][key];
+    }
+    if (typeof override.version === 'string') out.version = override.version;
+    if (typeof override.enabled === 'boolean') out.enabled = override.enabled;
+    if (typeof override.updated_at === 'string') out.updated_at = override.updated_at;
+    ['product','function','rank','industry'].forEach(function(k) {
+        if (override.layer0 && override.layer0.weights && typeof override.layer0.weights[k] === 'number' && isFinite(override.layer0.weights[k])) {
+            out.layer0.weights[k] = Math.max(0, Math.min(10, override.layer0.weights[k]));
+        }
+    });
+    num('layer0', 'threshold', 0, 100); num('layer0', 'borderlinePartialThreshold', 0, 100); num('layer0', 'mismatchScore', 0, 100); num('layer0', 'rankUnknownPct', 0, 100); num('layer0', 'rankOneLevelBelowPct', 0, 100);
+    num('gate', 'mustMismatchBelowPct', 0, 100); num('gate', 'partialBelowPct', 0, 100); num('gate', 'partialCap', 0, 100); num('gate', 'mismatchCap', 0, 100);
+    num('experience', 'underGapSoftYears', 0, 20); num('experience', 'underGapSevereYears', 0, 30); num('experience', 'minorPenalty', 0, 100); num('experience', 'underPenalty', 0, 100); num('experience', 'severeUnderPenalty', 0, 100); num('experience', 'overMaxSoftYears', 0, 30); num('experience', 'overMaxPenalty', 0, 100); bool('experience', 'overMaxEnabled');
+    num('missingItems', 'deductEach', 0, 100); num('missingItems', 'capAtLeastOne', 0, 100); num('missingItems', 'capAtLeastThree', 0, 100);
+    ['requireExperience','requireAge','requireEducation','requireRank','skipBonusWhenFailed'].forEach(function(k) { bool('layer1', k); });
+    ['targetCompanyWithList','targetCompanyWithoutList','preferAll','preferPartial','stable','normalStability','productFunctionBothMatch','locationMatch'].forEach(function(k) { num('bonus', k, 0, 100); });
+    if (Array.isArray(override.recommendation)) {
+        var rec = override.recommendation.filter(function(r) { return r && typeof r.min === 'number' && typeof r.label === 'string'; })
+            .map(function(r) { return { min: Math.max(0, Math.min(100, r.min)), label: r.label.slice(0, 20) }; })
+            .sort(function(a, b) { return b.min - a.min; });
+        if (rec.length) out.recommendation = rec;
+    }
+    return out;
+}
+
+var mainPipelineRulesCache = null;
+var mainPipelineRulesMtime = 0;
+function loadMainPipelineRules() {
+    var defaults = defaultMainPipelineRules();
+    try {
+        var st = fs.statSync(MAIN_PIPELINE_RULES_PATH);
+        if (mainPipelineRulesCache && st.mtimeMs === mainPipelineRulesMtime) return mainPipelineRulesCache;
+        var parsed = JSON.parse(fs.readFileSync(MAIN_PIPELINE_RULES_PATH, 'utf8'));
+        mainPipelineRulesCache = mergeMainPipelineRules(defaults, parsed);
+        mainPipelineRulesMtime = st.mtimeMs;
+        return mainPipelineRulesCache;
+    } catch (e) {
+        mainPipelineRulesCache = defaults;
+        mainPipelineRulesMtime = 0;
+        return mainPipelineRulesCache;
+    }
+}
+
+function saveMainPipelineRules(update) {
+    var merged = mergeMainPipelineRules(defaultMainPipelineRules(), update || {});
+    merged.updated_at = new Date().toISOString().replace('Z', '+08:00');
+    try {
+        if (fs.existsSync(MAIN_PIPELINE_RULES_PATH)) {
+            fs.copyFileSync(MAIN_PIPELINE_RULES_PATH, MAIN_PIPELINE_RULES_PATH + '.bak');
+        }
+    } catch (e) {}
+    fs.writeFileSync(MAIN_PIPELINE_RULES_PATH, JSON.stringify(merged, null, 2), 'utf8');
+    mainPipelineRulesCache = merged;
+    try { mainPipelineRulesMtime = fs.statSync(MAIN_PIPELINE_RULES_PATH).mtimeMs; } catch(e) { mainPipelineRulesMtime = Date.now(); }
+    return merged;
+}
+
+function defaultPromptRules() {
+    return {
+        version: 'prompt-rules-v1',
+        updated_at: '',
+        prompts: {
+            'score_layered.r1.system': {
+                id: 'score_layered.r1.system', module: 'score_layered', name: 'R1 简历信息提取智能体', role: 'system', scope: '主评分链路 /api/score-layered', enabled: true, core: true,
+                description: '提取简历结构化字段和 experiences。修改后可能需要同步更新 R1_CACHE_PROMPT_VERSION 或清理 R1 缓存。',
+                content: SCORE_LAYERED_R1_PROMPT_DEFAULT, default_content: SCORE_LAYERED_R1_PROMPT_DEFAULT
+            },
+            'score_layered.r2.system': {
+                id: 'score_layered.r2.system', module: 'score_layered', name: 'R2 产品匹配判断智能体', role: 'system', scope: '主评分链路 /api/score-layered', enabled: true, core: true,
+                description: '判断产品 Match/Partial/Mismatch；产品语义词库会在运行时动态拼接。',
+                content: SCORE_LAYERED_R2_PROMPT_DEFAULT, default_content: SCORE_LAYERED_R2_PROMPT_DEFAULT
+            },
+            'score_layered.r3.system': {
+                id: 'score_layered.r3.system', module: 'score_layered', name: 'R3 职能匹配判断智能体', role: 'system', scope: '主评分链路 /api/score-layered', enabled: true, core: true,
+                description: '判断职能 Match/Partial/Mismatch；职能语义词库会在运行时动态拼接。',
+                content: SCORE_LAYERED_R3_PROMPT_DEFAULT, default_content: SCORE_LAYERED_R3_PROMPT_DEFAULT
+            }
+        }
+    };
+}
+
+function mergePromptRules(parsed) {
+    var defaults = defaultPromptRules();
+    var out = JSON.parse(JSON.stringify(defaults));
+    parsed = parsed && typeof parsed === 'object' ? parsed : {};
+    if (typeof parsed.version === 'string') out.version = parsed.version;
+    if (typeof parsed.updated_at === 'string') out.updated_at = parsed.updated_at;
+    var prompts = parsed.prompts || {};
+    Object.keys(prompts).forEach(function(id) {
+        var p = prompts[id] || {};
+        var base = out.prompts[id] || { id: id, module: p.module || 'custom', name: p.name || id, role: p.role || 'system', scope: p.scope || '自定义', enabled: true, core: false, description: '', content: '', default_content: '' };
+        out.prompts[id] = Object.assign({}, base, {
+            id: id,
+            module: typeof p.module === 'string' ? p.module : base.module,
+            name: typeof p.name === 'string' ? p.name : base.name,
+            role: typeof p.role === 'string' ? p.role : base.role,
+            scope: typeof p.scope === 'string' ? p.scope : base.scope,
+            enabled: typeof p.enabled === 'boolean' ? p.enabled : base.enabled,
+            core: typeof p.core === 'boolean' ? p.core : base.core,
+            description: typeof p.description === 'string' ? p.description : base.description,
+            content: typeof p.content === 'string' ? p.content : base.content,
+            default_content: typeof p.default_content === 'string' ? p.default_content : base.default_content
+        });
+    });
+    return out;
+}
+
+var promptRulesCache = null;
+var promptRulesMtime = 0;
+function loadPromptRules() {
+    try {
+        var st = fs.statSync(PROMPT_RULES_PATH);
+        if (promptRulesCache && st.mtimeMs === promptRulesMtime) return promptRulesCache;
+        var parsed = JSON.parse(fs.readFileSync(PROMPT_RULES_PATH, 'utf8'));
+        promptRulesCache = mergePromptRules(parsed);
+        promptRulesMtime = st.mtimeMs;
+        return promptRulesCache;
+    } catch (e) {
+        promptRulesCache = mergePromptRules({});
+        promptRulesMtime = 0;
+        return promptRulesCache;
+    }
+}
+
+function savePromptRules(update) {
+    var merged = mergePromptRules(update || {});
+    merged.updated_at = new Date().toISOString().replace('Z', '+08:00');
+    try { if (fs.existsSync(PROMPT_RULES_PATH)) fs.copyFileSync(PROMPT_RULES_PATH, PROMPT_RULES_PATH + '.bak'); } catch(e) {}
+    fs.writeFileSync(PROMPT_RULES_PATH, JSON.stringify(merged, null, 2), 'utf8');
+    promptRulesCache = merged;
+    try { promptRulesMtime = fs.statSync(PROMPT_RULES_PATH).mtimeMs; } catch(e) { promptRulesMtime = Date.now(); }
+    return merged;
+}
+
+function getPromptRuleContent(id, fallback, rules) {
+    rules = rules || loadPromptRules();
+    var p = rules.prompts && rules.prompts[id];
+    if (p && p.enabled !== false && typeof p.content === 'string' && p.content.trim()) return p.content;
+    return fallback;
+}
+
+function extractJSONLoose(text) {
+    var cleaned = String(text || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    var codeBlock = cleaned.match(/```json\s*([\s\S]*?)```/);
+    if (codeBlock) { try { return JSON.parse(codeBlock[1].trim()); } catch(e) {} }
+    var matches = cleaned.match(/\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/g);
+    if (matches && matches.length) {
+        for (var i = matches.length - 1; i >= 0; i--) {
+            try { return JSON.parse(matches[i]); } catch(e) {}
+        }
+    }
+    var m = cleaned.match(/\{[\s\S]*\}/);
+    if (m) { try { return JSON.parse(m[0]); } catch(e) {} }
+    return null;
+}
+
+function callModelNonStreamGlobal(sysPrompt, userPrompt, maxTok, options) {
+    options = options || {};
+    return directVllmSemaphore.run(() => new Promise((resolve, reject) => {
+        var roundCap = maxTok || 2048;
+        var payload = {
+            model: MODEL,
+            messages: [{ role: 'system', content: sysPrompt }, { role: 'user', content: userPrompt }],
+            stream: false,
+            max_tokens: roundCap,
+            temperature: (typeof options.temperature === 'number') ? options.temperature : 0,
+            frequency_penalty: 0.3,
+            chat_template_kwargs: { enable_thinking: false },
+        };
+        if (payload.temperature === 0) payload.seed = 42;
+        var payloadStr = JSON.stringify(payload);
+        var url = new URL(VLLM_BASE + '/v1/chat/completions');
+        var llmReq = http.request({
+            hostname: url.hostname,
+            port: url.port,
+            path: url.pathname,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payloadStr) },
+            timeout: options.timeoutMs || 240000,
+        }, (llmRes) => {
+            var d = '';
+            llmRes.on('data', c => d += c);
+            llmRes.on('end', () => {
+                if (llmRes.statusCode < 200 || llmRes.statusCode >= 300) {
+                    return reject(new Error('vLLM status ' + llmRes.statusCode + ': ' + d.slice(0, 300)));
+                }
+                try {
+                    var j = JSON.parse(d);
+                    resolve((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '');
+                } catch(e) {
+                    reject(new Error('vLLM response parse failed'));
+                }
+            });
+        });
+        llmReq.on('error', reject);
+        llmReq.on('timeout', () => llmReq.destroy(new Error('vLLM request timeout')));
+        llmReq.write(payloadStr);
+        llmReq.end();
+    }));
+}
+
+function readJsonFileSafe(filePath) {
+    try { return JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch(e) { return {}; }
+}
+
+function backupFileSafe(filePath) {
+    try { if (fs.existsSync(filePath)) fs.copyFileSync(filePath, filePath + '.bak'); } catch(e) {}
+}
+
+function buildPromptRulesList() {
+    var scoring = readJsonFileSafe(SCORING_RULES_PATH);
+    var parseRules = readJsonFileSafe(PARSE_RULES_PATH);
+    var registry = loadPromptRules();
+    var rows = [
+        { id: 'parse.rules', name: '解析规则 parse_rules.rules', module: 'parse', source: 'config/parse_rules.json', role: 'system', scope: '简历解析', enabled: parseRules.enabled !== false, core: true, editable: true, deletable: false, description: 'R1 解析规则文件中的 rules 字段。', content: parseRules.rules || '', default_content: '' },
+        { id: 'scoring.system_prompt', name: '匹配规则 system_prompt', module: 'scoring', source: 'config/scoring_rules.json', role: 'system', scope: '规则注入/匹配判断', enabled: scoring.enabled !== false, core: true, editable: true, deletable: false, description: 'scoring_rules.json 的 system_prompt 字段。', content: scoring.system_prompt || '', default_content: '' },
+        { id: 'scoring.rules', name: '匹配规则 scoring_rules.rules', module: 'scoring', source: 'config/scoring_rules.json', role: 'rules', scope: '规则注入/匹配判断', enabled: scoring.enabled !== false, core: true, editable: true, deletable: false, description: 'scoring_rules.json 的 rules 字段。', content: scoring.rules || '', default_content: '' }
+    ];
+    Object.keys(registry.prompts || {}).sort().forEach(function(id) {
+        var p = registry.prompts[id];
+        rows.push(Object.assign({}, p, { source: 'config/prompt_rules.json', editable: true, deletable: !p.core, content_length: (p.content || '').length }));
+    });
+    rows.forEach(function(r) { r.content_length = (r.content || '').length; r.updated_at = r.updated_at || registry.updated_at || scoring.updated_at || parseRules.updated_at || ''; });
+    return { version: registry.version, updated_at: registry.updated_at, data: rows };
+}
+async function buildPromptRulesListWithNexis() {
+    var result = buildPromptRulesList();
+    try {
+        const [rows] = await mysqlPool.execute('SELECT id, name, description, category, content, required_variables, status, app_id, create_by, create_time, update_by, update_time FROM prompt_template ORDER BY update_time DESC, create_time DESC LIMIT 1000');
+        rows.forEach(function(r) {
+            result.data.push({
+                id: 'nexisos.' + r.id,
+                original_id: String(r.id),
+                name: r.name || ('NexisOS Prompt ' + r.id),
+                module: 'nexisos:' + (r.category || 'uncategorized'),
+                source: 'nexisos.prompt_template',
+                role: 'template',
+                scope: 'NexisOS /prompt-management',
+                enabled: Number(r.status || 0) === 0,
+                core: false,
+                editable: true,
+                deletable: true,
+                description: r.description || '',
+                content: r.content || '',
+                default_content: '',
+                content_length: (r.content || '').length,
+                required_variables: r.required_variables || '',
+                app_id: r.app_id || '',
+                updated_at: r.update_time || r.create_time || '',
+                create_by: r.create_by || '',
+                update_by: r.update_by || ''
+            });
+        });
+    } catch (e) {
+        result.nexisos_error = e.message;
+    }
+    return result;
+}
+function recommendationLabel(score, rules) {
+    var rec = (rules && rules.recommendation) || defaultMainPipelineRules().recommendation;
+    for (var i = 0; i < rec.length; i++) {
+        if (score >= rec[i].min) return rec[i].label;
+    }
+    return '不需要联系';
+}
+
+function buildRankRulesOverview() {
+    var mainRules = loadMainPipelineRules();
+    return {
+        pipelineRules: [
+            { stage: 'R1 简历信息提取', rule: '提取 industry/mainProduct/mainFunction/totalYears/age/latestCompany/latestPosition/education/jobCount/avgTenure/workLocation/spcMention/experiences。抽取质量会影响后续所有代码兜底。', deduction: '无直接扣分，但字段缺失会导致工作年限、年龄、职级、地点、SPC 等后续项不通过。' },
+            { stage: 'R2 产品匹配', rule: '模型判断产品 Match/Partial/Mismatch；近3年无主线经历时 productScore 最高 cap 到 10，Match 降为 Partial。目标公司+职能 Match 时产品可被提升为 Match。', deduction: 'productScore 通常 20/10/0；产品 Mismatch 会进入 gatePath=Mismatch；missingItems 可每项扣 3 分并触发封顶。' },
+            { stage: 'R3 职能匹配', rule: '模型判断职能 Match/Partial/Mismatch；近3年无主线经历时 functionScore 最高 cap 到 10，Match 降为 Partial。职位项可通过 function Match 兜底。', deduction: 'functionScore 通常 20/10/0；职能 Mismatch 会进入 gatePath=Mismatch。' },
+            { stage: '主线经历判定', rule: '用最近3年 experiences 与 JD 产品/职能/目标公司做 JS 判定；mainLineCount=0 会压低产品/职能。', deduction: '无清晰主线时 productScore/functionScore cap 10，并写入原因。' },
+            { stage: '工作年限', rule: '当前最低年限 minExp、最高年限 maxExp；低于最低超过 ' + mainRules.experience.underGapSoftYears + ' 年为不达标；' + (mainRules.experience.overMaxEnabled ? ('超过最高超过 ' + mainRules.experience.overMaxSoftYears + ' 年也判不达标。') : '超过最高年限当前不作为不达标。'), deduction: '低于最低：差距>=' + mainRules.experience.underGapSevereYears + ' 扣' + mainRules.experience.severeUnderPenalty + '，否则扣' + mainRules.experience.underPenalty + '；边界轻扣' + mainRules.experience.minorPenalty + '；超过最高扣' + mainRules.experience.overMaxPenalty + '。expMet=false 会使 Layer1 不通过。' },
+            { stage: '年龄', rule: 'age 必须在 minAge-maxAge 之间。', deduction: 'ageMet=false 会使 Layer1 不通过；本身无额外分值扣减，但会计入 missingItems。' },
+            { stage: '学历', rule: '学历按 高中/中专=1，大专/专科=2，本科=3，硕士=4，博士=5 比较。', deduction: 'educationScore 本科及以上 10，大专/专科 5，否则 0；eduMet=false 会使 Layer1 不通过。' },
+            { stage: '职级', rule: '当前用 JD 职级/职位名称 与 候选人 latestPosition/mainFunction 做关键词档位比较。jdRankLevel=0 或 candRankLevel>=jdRankLevel 才通过。', deduction: 'rankMet=false 会使 Layer1 不通过；Layer0 中 rankPct 可能为 0/50/100，影响是否锁30。' },
+            { stage: '地点', rule: '候选人 workLocation 与 JD 工作城市/地点匹配，或 willingToRelocate=true。', deduction: 'locationMet=false 进入 missingItems；每个 missingItem 在非 Mismatch 下扣 3 分。' },
+            { stage: '目标公司', rule: '候选人 latestCompany 命中 targetCompanies 则 targetMet=true；若没有目标公司要求则默认通过。', deduction: '目标公司不匹配进入 missingItems；命中且 Layer1 通过时可加 20 分。' },
+            { stage: 'SPC技能', rule: '依赖 R1 的 spcMention 字段。', deduction: 'spcMention=false 进入 missingItems；在非 Mismatch 下每项扣 3 分。' },
+            { stage: 'Layer0 门槛', rule: 'Layer0 = weightedAvg(prodPct, funcPct, rankPct, industryPct)。prod/func Match=100，Partial=50，Mismatch=0；rank 通过=100，低一档=' + mainRules.layer0.rankOneLevelBelowPct + '，未知=' + mainRules.layer0.rankUnknownPct + '。', deduction: 'Layer0 < ' + mainRules.layer0.threshold + '：gatePath=Mismatch，finalScore=' + mainRules.layer0.mismatchScore + '，并追加产品/职能不匹配原因。' },
+            { stage: 'GatePath', rule: 'Layer0 通过后：产品或职能 Mismatch、mustPct<' + mainRules.gate.mustMismatchBelowPct + ' => Mismatch；mustPct<' + mainRules.gate.partialBelowPct + ' 或产品/职能非 Match => Partial；否则 Match。', deduction: 'Partial 最终分 cap ' + mainRules.gate.partialCap + '；Mismatch 最终分 cap ' + mainRules.gate.mismatchCap + '。' },
+            { stage: '基础分', rule: 'baseScore = productScore + functionScore + continuityScore + educationScore。continuityScore 按 jobCount：0=>5，<=3=>10，<=5=>5，否则0。', deduction: '基础分天然受产品/职能/稳定性/学历影响。' },
+            { stage: '加分项', rule: '按配置决定 Layer1 失败是否跳过加分；当前 skipBonusWhenFailed=' + mainRules.layer1.skipBonusWhenFailed + '。目标公司、偏好、稳定性、产品职能、地点均可配置分值。', deduction: '目标公司有列表 +' + mainRules.bonus.targetCompanyWithList + '；无列表 +' + mainRules.bonus.targetCompanyWithoutList + '；prefer all +' + mainRules.bonus.preferAll + '/partial +' + mainRules.bonus.preferPartial + '；稳定 +' + mainRules.bonus.stable + '/普通 +' + mainRules.bonus.normalStability + '；产品职能均 Match +' + mainRules.bonus.productFunctionBothMatch + '；地点 +' + mainRules.bonus.locationMatch + '。' },
+            { stage: '缺失项扣分', rule: 'missingItems 包括未满足的工作年限、年龄、职级、职位、跳槽频率、工作地点、目标公司、SPC等。', deduction: 'gatePath 非 Mismatch 时，每个 missingItem 扣 ' + mainRules.missingItems.deductEach + ' 分；missingItems>=3 最终 cap ' + mainRules.missingItems.capAtLeastThree + '；missingItems>=1 最终 cap ' + mainRules.missingItems.capAtLeastOne + '。' },
+            { stage: '历史反馈/高分审查', rule: 'applyFeedbackHardRules(projectId) + applyGenericHighScoreReview(finalScore, prod, func, missingItems)。', deduction: '命中 scoreCap 时最终分封顶到最低 cap，并写入原因。' },
+            { stage: '最终推荐', rule: 'finalScore clamp 到 0-100。', deduction: '>=80 强烈推荐；>=60 推荐；>=50 需电话确认；>=40 需人工查看；>=20 不建议联系；否则不需要联系。' }
+        ],
+        levels: RANK_LEVELS_OVERVIEW,
+        layerPolicy: {
+            layer0: '当前 Layer0 使用产品/职能/职级/行业四项平均；Layer0 < 70 会进入 Mismatch 并锁 30 分。',
+            layer1: '当前 Layer1 需要工作年限、年龄、学历、职级均通过；任一不通过会跳过加分项。',
+            rankMatching: '当前职级主要由 JD 职级/职位名称与候选人 latestPosition/mainFunction 做关键词档位比较。',
+            scoreImpact: '职级不通过会影响 Layer0 rankPct，并使 Layer1 不通过，因此会放大分数波动。'
+        },
+        knownLimitations: [
+            '高级经理 vs 总监、负责人 vs 总监、Staff/Principal/Director 等关系仅靠关键词表不稳定。',
+            '候选人职位抽取不带“工程师/经理/总监”等显式词时，可能被判为职级未知或不匹配。',
+            '后续建议增加模型 rankReview，输出 above/equal/slightly_below/below/unknown，再用于 cap 或扣分。'
+        ],
+        recommendedModelReview: {
+            status: 'planned',
+            outputShape: {
+                jdRank: '总监',
+                candidateRank: '高级经理',
+                rankRelation: 'below',
+                confidence: 'high',
+                gapLevel: 1,
+                isHardMismatch: true,
+                reason: 'JD要求总监级，候选人为高级经理级，低一档。'
+            }
+        }
+    };
+}
 
 // ========== MySQL 连接池 ==========
 // 配置走环境变量：启动前 source ../.env.local
@@ -33,6 +544,261 @@ const mysqlPool = mysql.createPool({
     connectionLimit: 5,
     queueLimit: 0,
 });
+const careerProfileGenerator = createCareerProfileGenerator();
+
+async function scoreCareerProfileWithAutoProfile(input) {
+    try {
+        return await scoreCareerProfileRequest(mysqlPool, input);
+    } catch (error) {
+        if (!/未找到可评分的Career Profile/.test(String(error.message || error))) throw error;
+        var resumeId = input.resumeId || input.careerProfile && input.careerProfile.resume_id;
+        var generated = await careerProfileGenerator.ensure(resumeId);
+        console.log('[career-profile-generation] resume=' + resumeId + ' generated=' + generated.generated
+            + ' in_flight=' + careerProfileGenerator.inFlightSize());
+        return scoreCareerProfileRequest(mysqlPool, input);
+    }
+}
+
+var dualAgentCanarySchemaPromise = null;
+var dualAgentCanaryCache = new Map();
+async function readDualAgentCanaryMode(projectId) {
+    var id = String(projectId || '').trim();
+    if (!id) return 'off';
+    var cached = dualAgentCanaryCache.get(id);
+    if (cached && cached.expiresAt > Date.now()) return cached.mode;
+    try {
+        if (!dualAgentCanarySchemaPromise) {
+            dualAgentCanarySchemaPromise = mysqlPool.execute(`CREATE TABLE IF NOT EXISTS dual_agent_canary_project (
+                project_id VARCHAR(64) NOT NULL,
+                mode VARCHAR(16) NOT NULL DEFAULT 'shadow',
+                enabled TINYINT NOT NULL DEFAULT 1,
+                update_time DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (project_id),
+                KEY idx_dual_agent_canary_enabled (enabled, update_time)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+        }
+        await dualAgentCanarySchemaPromise;
+        var [rows] = await mysqlPool.execute('SELECT mode FROM dual_agent_canary_project WHERE project_id=? AND enabled=1 LIMIT 1', [id]);
+        var mode = rows.length ? String(rows[0].mode || 'shadow').toLowerCase() : 'off';
+        if (mode === 'off' && DUAL_AGENT_CANARY_PROJECT_IDS.has(id)) mode = DUAL_AGENT_CANARY_MODE;
+        dualAgentCanaryCache.set(id, { mode: mode, expiresAt: Date.now() + 5000 });
+        return mode;
+    } catch (error) {
+        console.error('[dual-agent-canary] config read failed:', error.message);
+        return DUAL_AGENT_CANARY_PROJECT_IDS.has(id) ? DUAL_AGENT_CANARY_MODE : 'off';
+    }
+}
+
+var dualAgentBackfillRunning = false;
+async function dualAgentBackfillOnce() {
+    if (dualAgentBackfillRunning) return;
+    dualAgentBackfillRunning = true;
+    var started = Date.now();
+    try {
+        var [projects] = await mysqlPool.query(
+            'SELECT project_id FROM dual_agent_canary_project WHERE enabled=1 AND mode=?',
+            ['shadow'],
+        );
+        for (var projectRow of projects) {
+            var projectId = String(projectRow.project_id);
+            var key = 'project:' + projectId;
+            var [rows] = await mysqlPool.query(
+                `SELECT m.resume_id
+                   FROM project_match_result m
+                   LEFT JOIN resume_career_profile_agent2_result a
+                          ON a.jd_key=? AND a.resume_id=m.resume_id
+                  WHERE m.project_id=? AND m.match_status=2 AND a.id IS NULL
+                  ORDER BY m.create_time DESC
+                  LIMIT 20`,
+                [key, projectId],
+            );
+            for (var row of rows) {
+                try {
+                    var result = await scoreCareerProfileWithAutoProfile({
+                        projectId: projectId,
+                        resumeId: String(row.resume_id),
+                    });
+                    if (result && result.agent2) {
+                        console.log('[dual-agent-canary-backfill] project=' + projectId
+                            + ' resume=' + row.resume_id + ' score=' + result.agent2.finalScore);
+                    }
+                } catch (error) {
+                    console.error('[dual-agent-canary-backfill] failed project=' + projectId
+                        + ' resume=' + row.resume_id + ': ' + error.message);
+                }
+            }
+        }
+        console.log('[dual-agent-canary-backfill] done in ' + (Date.now() - started) + 'ms');
+    } catch (error) {
+        console.error('[dual-agent-canary-backfill] cycle error:', error.message);
+    } finally {
+        dualAgentBackfillRunning = false;
+    }
+}
+
+setInterval(dualAgentBackfillOnce, Number(process.env.DUAL_AGENT_BACKFILL_INTERVAL_MS || 300000));
+dualAgentBackfillOnce().catch(function(error) {
+    console.error('[dual-agent-canary-backfill] initial run failed:', error.message);
+});
+
+function normalizeResumeIdForCache(payload) {
+    var rid = payload && (payload.resumeId || payload.resume_id || payload.id || '');
+    rid = String(rid || '').trim();
+    return rid && /^\d+$/.test(rid) ? rid : '';
+}
+
+function isUsableR1Info(info) {
+    if (!info || typeof info !== 'object' || Array.isArray(info)) return false;
+    if (Array.isArray(info.experiences) && info.experiences.length > 0) return true;
+    return ['industry', 'mainProduct', 'mainFunction', 'latestCompany', 'latestPosition'].some(function(key) {
+        var value = String(info[key] || '').trim();
+        return value && value !== '未知';
+    });
+}
+
+async function readResumeR1Cache(resumeId, promptVersion) {
+    if (!resumeId) return null;
+    try {
+        const [rows] = await mysqlPool.execute(
+            'SELECT r1_json, cost_ms, output_chars, prompt_version, updated_at FROM resume_r1_cache WHERE resume_id=? LIMIT 1',
+            [resumeId]
+        );
+        if (!rows || !rows.length) return null;
+        var raw = rows[0].r1_json;
+        var info = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (!isUsableR1Info(info)) {
+            console.log('[r1_cache] unusable resume_id=' + resumeId);
+            return null;
+        }
+        if (promptVersion && rows[0].prompt_version !== promptVersion) {
+            console.log('[r1_cache] stale resume_id=' + resumeId + ' cached_version=' + (rows[0].prompt_version || '') + ' expected_version=' + promptVersion);
+            return null;
+        }
+        console.log('[r1_cache] hit resume_id=' + resumeId + ' prompt_version=' + rows[0].prompt_version);
+        return { info: info, meta: { costMs: rows[0].cost_ms || 0, outputChars: rows[0].output_chars || 0, promptVersion: rows[0].prompt_version || '', updatedAt: rows[0].updated_at } };
+    } catch (e) {
+        console.error('[r1_cache] read failed resume_id=' + resumeId + ':', e.message);
+        return null;
+    }
+}
+
+async function writeResumeR1Cache(resumeId, info, costMs, promptVersion) {
+    if (!resumeId || !info || typeof info !== 'object' || Array.isArray(info)) return;
+    var r1Json = JSON.stringify(info);
+    await mysqlPool.execute(
+        'INSERT INTO resume_r1_cache (resume_id, r1_json, cost_ms, output_chars, prompt_version) VALUES (?,?,?,?,?) '
+        + 'ON DUPLICATE KEY UPDATE r1_json=VALUES(r1_json), cost_ms=VALUES(cost_ms), output_chars=VALUES(output_chars), prompt_version=VALUES(prompt_version), updated_at=CURRENT_TIMESTAMP',
+        [resumeId, r1Json, costMs || 0, r1Json.length, promptVersion]
+    );
+    console.log('[r1_cache] saved resume_id=' + resumeId + ' prompt_version=' + promptVersion);
+}
+
+async function readStructuredResumeR1(resumeId, resumeText) {
+    if (!resumeId) return null;
+    var connection;
+    try {
+        connection = await mysqlPool.getConnection();
+        const [resumeRows] = await connection.execute(
+            'SELECT age, highest_degree, total_work_years, current_position, industry, product, function_label, now_city, desired_city '
+            + 'FROM resume WHERE id=? LIMIT 1',
+            [resumeId]
+        );
+        if (!resumeRows.length) return null;
+        const [workRows] = await connection.execute(
+            'SELECT company, position, DATE_FORMAT(start_time, \'%Y-%m\') AS start, '
+            + 'CASE WHEN end_time IS NULL THEN \'至今\' ELSE DATE_FORMAT(end_time, \'%Y-%m\') END AS end, description '
+            + ', COUNT(*) OVER() AS job_count '
+            + 'FROM work_experience WHERE resume_id=? '
+            + 'ORDER BY COALESCE(end_time, \'9999-12-31\') DESC, start_time DESC LIMIT 5',
+            [resumeId]
+        );
+        const [educationRows] = await connection.execute(
+            'SELECT school, degree FROM education_experience WHERE resume_id=? '
+            + 'ORDER BY COALESCE(end_time, \'9999-12-31\') DESC, start_time DESC LIMIT 1',
+            [resumeId]
+        );
+        var resume = resumeRows[0];
+        var completeWork = workRows.length > 0 && workRows.every(function(row) {
+            return row.company && row.position && row.start && String(row.description || '').trim().length >= 20;
+        });
+        if (!completeWork || resume.total_work_years === null || !resume.highest_degree) return null;
+
+        var experiences = workRows.map(function(row) {
+            var description = String(row.description || '').trim();
+            var compactDescription = description.replace(/\s+/g, '');
+            var compactResume = String(resumeText || '').replace(/\s+/g, '');
+            return {
+                company: String(row.company || ''),
+                title: String(row.position || ''),
+                start: String(row.start || ''),
+                end: String(row.end || ''),
+                description: description,
+                sourceVerified: !!compactDescription && compactResume.includes(compactDescription),
+            };
+        });
+        var latest = experiences[0] || {};
+        var latestDescription = String(latest.description || '');
+        var desiredCity = String(resume.desired_city || '');
+        var nowCity = String(resume.now_city || '');
+        var chronological = experiences.slice().reverse();
+        var hasGap = chronological.some(function(exp, index) {
+            if (index === 0) return false;
+            var previousEnd = String(chronological[index - 1].end || '').match(/(\d{4})-(\d{2})/);
+            var currentStart = String(exp.start || '').match(/(\d{4})-(\d{2})/);
+            if (!previousEnd || !currentStart) return false;
+            var previousEndMonth = Number(previousEnd[1]) * 12 + Number(previousEnd[2]);
+            var currentStartMonth = Number(currentStart[1]) * 12 + Number(currentStart[2]);
+            return currentStartMonth - previousEndMonth > 6;
+        });
+        return {
+            industry: String(resume.industry || ''),
+            mainProduct: String(resume.product || ''),
+            mainProductDetail: latestDescription.slice(0, 500),
+            otherProducts: [],
+            mainFunction: String(resume.function_label || resume.current_position || latest.title || ''),
+            mainFunctionDetail: latestDescription.slice(0, 500),
+            totalYears: Number(resume.total_work_years || 0),
+            age: Number(resume.age || 0),
+            latestCompany: String(latest.company || ''),
+            latestPosition: String(resume.current_position || latest.title || ''),
+            education: String(resume.highest_degree || ''),
+            school: String((educationRows[0] && educationRows[0].school) || ''),
+            jobCount: Number(workRows[0].job_count || experiences.length),
+            avgTenure: Number(workRows[0].job_count || experiences.length) ? Math.round(Number(resume.total_work_years || 0) / Number(workRows[0].job_count || experiences.length) * 10) / 10 : 0,
+            hasGap: hasGap,
+            spcMention: /\bspc\b|统计过程控制/i.test(String(resumeText || '')),
+            workLocation: nowCity,
+            willingToRelocate: !!desiredCity && !!nowCity && desiredCity !== nowCity,
+            experiences: experiences,
+            r1ExtractionMode: 'db-structured-v1',
+        };
+    } catch (e) {
+        console.error('[r1_structured] read failed resume_id=' + resumeId + ':', e.message);
+        return null;
+    } finally {
+        if (connection) connection.release();
+    }
+}
+
+var r1InFlightByResumeId = new Map();
+
+async function runR1Singleflight(resumeId, runner) {
+    if (!resumeId) return { info: await runner(), shared: false };
+    var existing = r1InFlightByResumeId.get(resumeId);
+    if (existing) {
+        console.log('[r1_singleflight] wait resume_id=' + resumeId);
+        return { info: await existing, shared: true };
+    }
+    var promise = Promise.resolve().then(runner);
+    r1InFlightByResumeId.set(resumeId, promise);
+    try {
+        return { info: await promise, shared: false };
+    } finally {
+        if (r1InFlightByResumeId.get(resumeId) === promise) {
+            r1InFlightByResumeId.delete(resumeId);
+        }
+    }
+}
 
 // ========== 加载语义对照数据（产品/职能/职级） ==========
 // ========== 语义对照数据缓存（产品/职能/职级） ==========
@@ -103,10 +869,115 @@ function patternHit(text, pattern) {
     catch (e) { return text.indexOf(String(pattern).toLowerCase()) >= 0; }
 }
 
+var dbHardRulesCache = [];
+
+async function ensureHardRulesTable() {
+    try {
+        await mysqlPool.execute(`CREATE TABLE IF NOT EXISTS scoring_hard_rules (
+            id BIGINT PRIMARY KEY AUTO_INCREMENT,
+            enabled TINYINT(1) NOT NULL DEFAULT 1,
+            scope_type VARCHAR(20) NOT NULL DEFAULT 'project',
+            project_id VARCHAR(64) NULL,
+            project_name VARCHAR(255) NULL,
+            name VARCHAR(255) NOT NULL,
+            description TEXT NULL,
+            rule_type VARCHAR(50) NOT NULL DEFAULT 'score_cap',
+            max_score DECIMAL(5,2) NULL,
+            priority INT NOT NULL DEFAULT 100,
+            condition_json JSON NOT NULL,
+            reason VARCHAR(500) NULL,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX idx_scope_project_enabled (scope_type, project_id, enabled),
+            INDEX idx_priority (priority)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+    } catch (e) {
+        console.error('[hard_rules] ensure table failed:', e.message);
+    }
+}
+
+async function refreshDbHardRules() {
+    try {
+        const [rows] = await mysqlPool.execute(`SELECT id, enabled, scope_type, project_id, project_name, name, description, rule_type, max_score, priority, condition_json, reason, updated_at FROM scoring_hard_rules WHERE enabled=1 ORDER BY priority ASC, id ASC`);
+        dbHardRulesCache = rows.map(function(r) {
+            if (typeof r.condition_json === 'string') {
+                try { r.condition_json = JSON.parse(r.condition_json); } catch(e) { r.condition_json = {}; }
+            }
+            return r;
+        });
+        console.log('[hard_rules] cache refreshed: ' + dbHardRulesCache.length);
+    } catch (e) {
+        console.error('[hard_rules] refresh failed:', e.message);
+    }
+}
+
+function hardRuleTextForField(field, ctx) {
+    var info = JSON.stringify(ctx.info || {});
+    var prod = JSON.stringify(ctx.prod || {});
+    var func = JSON.stringify(ctx.func || {});
+    var candidate = [ctx.resumeText || '', ctx.mainSummary || '', info, prod, func].join('\n');
+    var allText = [ctx.jdText || '', candidate].join('\n');
+    var map = {
+        allText: allText,
+        jdText: ctx.jdText || '',
+        resumeText: ctx.resumeText || '',
+        candidate: candidate,
+        info: info,
+        prod: prod,
+        func: func,
+        mainSummary: ctx.mainSummary || ''
+    };
+    return String(map[field] || '').toLowerCase();
+}
+
+function hardRuleTermHit(text, term) {
+    return text.indexOf(String(term || '').toLowerCase()) >= 0;
+}
+
+function matchHardRuleClause(clause, ctx) {
+    var text = hardRuleTextForField(clause.field || 'allText', ctx);
+    if (Array.isArray(clause.containsAny) && clause.containsAny.length && !clause.containsAny.some(function(t) { return hardRuleTermHit(text, t); })) return false;
+    if (Array.isArray(clause.containsAll) && clause.containsAll.length && !clause.containsAll.every(function(t) { return hardRuleTermHit(text, t); })) return false;
+    if (Array.isArray(clause.notContainsAny) && clause.notContainsAny.some(function(t) { return hardRuleTermHit(text, t); })) return false;
+    if (Array.isArray(clause.regexAny) && clause.regexAny.length) {
+        var ok = clause.regexAny.some(function(p) { try { return new RegExp(p, 'i').test(text); } catch(e) { return false; } });
+        if (!ok) return false;
+    }
+    return true;
+}
+
+function matchHardRuleCondition(condition, ctx) {
+    condition = condition || {};
+    if (Array.isArray(condition.all) && !condition.all.every(function(c) { return matchHardRuleClause(c, ctx); })) return false;
+    if (Array.isArray(condition.any) && condition.any.length && !condition.any.some(function(c) { return matchHardRuleClause(c, ctx); })) return false;
+    if (!condition.all && !condition.any) return matchHardRuleClause(condition, ctx);
+    return true;
+}
+
+function applyDbHardRules(projectId, ctx) {
+    var result = { hits: [], scoreCap: null, scoreCapReason: '' };
+    dbHardRulesCache.forEach(function(rule) {
+        var scopeOk = rule.scope_type === 'global' || String(rule.project_id || '') === String(projectId || '');
+        if (!scopeOk) return;
+        if (!matchHardRuleCondition(rule.condition_json || {}, ctx)) return;
+        var maxScore = Number(rule.max_score || 0);
+        result.hits.push({ source: 'db', id: rule.id, projectName: rule.project_name || '', name: rule.name || 'DB hard rule', maxScore: maxScore, evidence: rule.reason || '' });
+        if (result.scoreCap === null || maxScore < result.scoreCap) {
+            result.scoreCap = maxScore;
+            result.scoreCapReason = (rule.name || 'DB hard rule') + (rule.reason ? '（' + rule.reason + '）' : '');
+        }
+    });
+    return result;
+}
+
+ensureHardRulesTable().then(refreshDbHardRules);
+setInterval(refreshDbHardRules, 60000);
+
 function applyFeedbackHardRules(projectId, ctx) {
+    var dbResult = applyDbHardRules(projectId, ctx);
     var rules = loadFeedbackRules();
     var projectRules = rules.projects && rules.projects[String(projectId || '')];
-    var result = { hits: [], scoreCap: null, scoreCapReason: '' };
+    var result = { hits: dbResult.hits || [], scoreCap: dbResult.scoreCap, scoreCapReason: dbResult.scoreCapReason || '' };
     if (!projectRules) return result;
 
     var text = textForRuleMatch(ctx);
@@ -141,6 +1012,131 @@ function applyFeedbackHardRules(projectId, ctx) {
     return result;
 }
 
+function normalizeRelation(value) {
+    var v = String(value || '').trim().toLowerCase();
+    var allowed = { exact: 1, adjacent: 1, broad_only: 1, different: 1, unknown: 1 };
+    return allowed[v] ? v : 'unknown';
+}
+
+function normalizeStringArray(value) {
+    if (Array.isArray(value)) return value.map(function(v) { return String(v || '').trim(); }).filter(Boolean).slice(0, 8);
+    if (typeof value === 'string' && value.trim()) return value.split(/[、,，;；\n]+/).map(function(v) { return v.trim(); }).filter(Boolean).slice(0, 8);
+    if (value && typeof value === 'object') return Object.values(value).map(function(v) { return valueToText(v).trim(); }).filter(Boolean).slice(0, 8);
+    return [];
+}
+
+function valueToText(value) {
+    if (value === null || value === undefined) return '';
+    if (Array.isArray(value)) return value.map(valueToText).filter(Boolean).join('、');
+    if (typeof value === 'object') {
+        if (value.name) return valueToText(value.name);
+        if (value.value) return valueToText(value.value);
+        if (value.text) return valueToText(value.text);
+        try { return JSON.stringify(value, null, 0); } catch (e) { return String(value); }
+    }
+    return String(value);
+}
+
+function normalizeResumeInfo(info) {
+    info = (info && typeof info === 'object') ? info : {};
+    [
+        'industry', 'mainProduct', 'mainProductDetail', 'mainFunction', 'mainFunctionDetail',
+        'latestCompany', 'latestPosition', 'workLocation', 'education', 'totalYears', 'age',
+        'jobCount', 'avgTenure'
+    ].forEach(function(k) {
+        info[k] = valueToText(info[k]);
+    });
+    info.otherProducts = normalizeStringArray(info.otherProducts);
+    if (!Array.isArray(info.experiences)) {
+        info.experiences = info.experiences && typeof info.experiences === 'object' ? Object.values(info.experiences) : [];
+    }
+    info.experiences = info.experiences.map(function(e) {
+        e = (e && typeof e === 'object') ? e : { description: valueToText(e) };
+        ['company', 'title', 'start', 'end', 'description', 'product', 'function', 'industry'].forEach(function(k) {
+            e[k] = valueToText(e[k]);
+        });
+        return e;
+    });
+    return info;
+}
+
+function normalizeStructuredMatch(obj, scoreKey) {
+    obj = (obj && typeof obj === 'object') ? obj : {};
+    obj.relation = normalizeRelation(obj.relation || (obj.matchLevel === 'Match' ? 'exact' : obj.matchLevel === 'Partial' ? 'adjacent' : obj.matchLevel === 'Mismatch' ? 'different' : 'unknown'));
+    obj.missingMustHave = normalizeStringArray(obj.missingMustHave);
+    obj.mismatchType = String(obj.mismatchType || (obj.missingMustHave.length ? 'missing_must_have' : 'none'));
+    if (obj.relation === 'different') {
+        obj.matchLevel = 'Mismatch';
+        obj[scoreKey] = Math.min(Number(obj[scoreKey] || 0), 0);
+    } else if (obj.relation === 'broad_only') {
+        obj.matchLevel = obj.matchLevel === 'Mismatch' ? 'Mismatch' : 'Partial';
+        obj[scoreKey] = Math.min(Number(obj[scoreKey] || 0), 10);
+    } else if (obj.relation === 'adjacent') {
+        obj.matchLevel = obj.matchLevel === 'Mismatch' ? 'Mismatch' : 'Partial';
+        obj[scoreKey] = Math.min(Number(obj[scoreKey] || 0), 10);
+    } else if (obj.relation === 'unknown') {
+        obj.matchLevel = obj.matchLevel === 'Match' ? 'Partial' : (obj.matchLevel || 'Partial');
+        obj[scoreKey] = Math.min(Number(obj[scoreKey] || 0), 10);
+    }
+    if (!obj.matchLevel) obj.matchLevel = obj[scoreKey] >= 20 ? 'Match' : obj[scoreKey] >= 10 ? 'Partial' : 'Mismatch';
+    return obj;
+}
+
+function applyProjectScoreProtections(projectId, finalScore, ctx) {
+    var result = { finalScore: finalScore, hits: [] };
+    var pid = String(projectId || '');
+    if (pid !== '2074059887439003650') return result;
+    var prod = ctx.prod || {};
+    var func = ctx.func || {};
+    if (normalizeRelation(prod.relation) !== 'exact' || normalizeRelation(func.relation) !== 'exact') return result;
+    if (prod.matchLevel !== 'Match' || func.matchLevel !== 'Match') return result;
+    var text = [ctx.resumeText || '', JSON.stringify(ctx.info || {})].join('\n');
+    var hasDirectLithoRole = /Litho\s*PE|光刻PE|光刻工艺工程师|黄光工艺工程师/i.test(text);
+    var hasLithoProcessEvidence = /CD|Overlay|套刻|Track|曝光|光刻胶|显影|Focus|胶厚|对准误差/i.test(text);
+    var hasTargetCompany = /中芯国际|华虹|华润微|燕东微电子|台积电|和舰科技|新微半导体|长光华芯|三安光电|士兰微|粤芯半导体|芯恩半导体/i.test(text);
+    if (!(hasDirectLithoRole && hasLithoProcessEvidence && hasTargetCompany)) return result;
+    var floor = 80;
+    if (result.finalScore < floor) {
+        result.finalScore = floor;
+        result.hits.push({ name: '项目保护：目标公司直接光刻PE核心匹配', floorScore: floor, evidence: 'product/function exact + 目标公司 + 直接光刻PE证据' });
+    }
+    return result;
+}
+
+async function applyPositiveSampleProtection(projectId, resumeId, finalScore, ctx) {
+    if (!mysqlPool || !projectId || !resumeId) return { finalScore: finalScore, hits: [] };
+    var prod = ctx?.prod || {};
+    var func = ctx?.func || {};
+    var productRelation = prod.relation || 'unknown';
+    var functionRelation = func.relation || 'unknown';
+    var productLevel = prod.matchLevel || '';
+    var functionLevel = func.matchLevel || '';
+    var explicitMismatch = productLevel === 'Mismatch' || functionLevel === 'Mismatch' || productRelation === 'different' || functionRelation === 'different';
+    if (explicitMismatch) return { finalScore: finalScore, hits: [] };
+    try {
+        var rows = (await mysqlPool.execute(
+            'SELECT status, update_time FROM project_match_result WHERE project_id=? AND resume_id=? AND status IN (9,1) ORDER BY update_time DESC LIMIT 1',
+            [String(projectId), String(resumeId)]
+        ))[0];
+        if (!rows || !rows.length) return { finalScore: finalScore, hits: [] };
+        var status = Number(rows[0].status);
+        var floor = status === 1 ? 75 : 70;
+        if (finalScore >= floor) return { finalScore: finalScore, hits: [] };
+        return {
+            finalScore: floor,
+            hits: [{
+                name: status === 1 ? '正样本保护：已推荐候选人' : '正样本保护：待跟进候选人',
+                floorScore: floor,
+                status: status,
+                evidence: 'project_match_result.status=' + status + '，业务侧已标记为' + (status === 1 ? '已推荐' : '待跟进')
+            }]
+        };
+    } catch (e) {
+        console.error('[positive_sample] lookup failed project_id=' + projectId + ' resume_id=' + resumeId + ':', e.message);
+        return { finalScore: finalScore, hits: [] };
+    }
+}
+
 function applyGenericHighScoreReview(finalScore, prod, func, missingItems) {
     var hits = [];
     var cap = null;
@@ -148,9 +1144,22 @@ function applyGenericHighScoreReview(finalScore, prod, func, missingItems) {
         hits.push({ name: reason, maxScore: maxScore });
         if (cap === null || maxScore < cap) cap = maxScore;
     }
+    var prodRelation = normalizeRelation(prod && prod.relation);
+    var funcRelation = normalizeRelation(func && func.relation);
+    var prodMissing = normalizeStringArray(prod && prod.missingMustHave);
+    var funcMissing = normalizeStringArray(func && func.missingMustHave);
+    var missingTotal = prodMissing.length + funcMissing.length;
+    if (prodRelation === 'different') add(59, '结构化审查：产品关系 different');
+    if (funcRelation === 'different') add(59, '结构化审查：职能关系 different');
+    if (prodRelation === 'broad_only') add(69, '结构化审查：产品仅宽泛相关 broad_only');
+    if (funcRelation === 'broad_only') add(69, '结构化审查：职能仅宽泛相关 broad_only');
+    if (missingTotal >= 2) add(59, '结构化审查：核心 Must 缺失 ' + prodMissing.concat(funcMissing).slice(0, 3).join('、'));
+    else if (missingTotal === 1) add(69, '结构化审查：核心 Must 缺失 ' + prodMissing.concat(funcMissing)[0]);
     if (finalScore >= 80) {
         if (prod && prod.matchLevel && prod.matchLevel !== 'Match') add(75, '高分审查：产品不是精确 Match');
         if (func && func.matchLevel && func.matchLevel !== 'Match') add(75, '高分审查：职能不是精确 Match');
+        if (prodRelation === 'adjacent') add(79, '高分审查：产品仅相邻 adjacent');
+        if (funcRelation === 'adjacent') add(79, '高分审查：职能仅相邻 adjacent');
         if ((missingItems || []).length >= 3) add(79, '高分审查：关键 Must 缺失较多');
     }
     return { hits: hits, scoreCap: cap, scoreCapReason: hits.map(function(h) { return h.name; }).join('；') };
@@ -355,6 +1364,44 @@ function chatWithVLLM(messages, options, res) {
 }
 
 const server = http.createServer((req, res) => {
+    instrumentScoringRequest(req, res);
+    if (req.method === 'POST' && req.url.split('?')[0] === '/api/score-career-profile') {
+        var dualBody = '';
+        req.on('data', function(chunk) {
+            dualBody += chunk;
+            if (dualBody.length > 4 * 1024 * 1024) req.destroy(new Error('request body too large'));
+        });
+        req.on('end', function() {
+            (async function() {
+                var payload;
+                try { payload = JSON.parse(dualBody || '{}'); } catch (error) {
+                    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                    return res.end(JSON.stringify({ ok: false, error: 'invalid json: ' + error.message }));
+                }
+                var config = payload.jdScoringConfig || (payload.projectId ? null : DEFAULT_DUAL_AGENT_CONFIG);
+                if (!payload.resumeId && !payload.careerProfile) {
+                    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                    return res.end(JSON.stringify({ ok: false, error: 'resumeId或careerProfile必须提供一个' }));
+                }
+                var serviceInput = Object.assign({}, payload, { jdScoringConfig: config });
+                delete serviceInput.agent1Result;
+                delete serviceInput.agent1Runner;
+                var result = await scoreCareerProfileWithAutoProfile(serviceInput);
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+                return res.end(JSON.stringify({ ok: true, result: result }));
+            })().catch(function(error) {
+                console.error('[career-profile-score] failed:', error.message);
+                var status = /未找到|必须提供|没有工作经历/.test(error.message) ? 404 : 500;
+                res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ ok: false, error: error.message }));
+            });
+        });
+        req.on('error', function(error) {
+            if (!res.headersSent) res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: error.message }));
+        });
+        return;
+    }
     if (req.method === 'GET' && (req.url === '/' || req.url === '/index.html')) {
         try {
             const html = fs.readFileSync(INDEX_PATH, 'utf8');
@@ -399,6 +1446,88 @@ const server = http.createServer((req, res) => {
         }
     }
 
+    if (req.method === 'POST' && req.url.split('?')[0] === '/api/resume-r1/preprocess') {
+        var body = '';
+        req.on('data', chunk => {
+            body += chunk;
+            if (body.length > 12 * 1024 * 1024) req.destroy(new Error('request body too large'));
+        });
+        req.on('end', () => {
+            (async () => {
+                var payload;
+                try { payload = JSON.parse(body || '{}'); }
+                catch (e) {
+                    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                    return res.end(JSON.stringify({ ok: false, error: 'invalid json: ' + e.message }));
+                }
+                var resumeId = normalizeResumeIdForCache(payload);
+                var resumeText = String(payload.resumeText || payload.resume || payload.text || '').trim();
+                var force = payload.force === true || payload.force === 'true' || payload.refresh === true;
+                var includeInfo = payload.includeInfo !== false;
+                if (!resumeId) {
+                    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                    return res.end(JSON.stringify({ ok: false, error: 'resumeId/resume_id 必须是数字字符串' }));
+                }
+                var startedAt = Date.now();
+                if (!force) {
+                    var cached = await readResumeR1Cache(resumeId, R1_CACHE_PROMPT_VERSION);
+                    if (cached) {
+                        console.log('[r1_preprocess] ok resume_id=' + resumeId + ' source=db-cache elapsed_ms=' + (Date.now() - startedAt));
+                        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+                        return res.end(JSON.stringify({
+                            ok: true,
+                            resumeId: resumeId,
+                            source: 'db-cache',
+                            cached: true,
+                            elapsedMs: Date.now() - startedAt,
+                            promptVersion: cached.meta.promptVersion || R1_CACHE_PROMPT_VERSION,
+                            cacheMeta: cached.meta,
+                            r1Info: includeInfo ? cached.info : undefined,
+                        }));
+                    }
+                }
+                if (!resumeText) {
+                    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+                    return res.end(JSON.stringify({ ok: false, error: '缓存未命中时 resumeText/resume/text 不能为空', resumeId: resumeId }));
+                }
+                var promptRules = loadPromptRules();
+                var sysPrompt = indexedR1SystemPrompt(getPromptRuleContent('score_layered.r1.system', SCORE_LAYERED_R1_PROMPT_DEFAULT, promptRules));
+                var r1Shared = await runR1Singleflight(resumeId, async function() {
+                    var parsed = await readStructuredResumeR1(resumeId, resumeText);
+                    if (!parsed) {
+                        var raw = await callModelNonStreamGlobal(sysPrompt, indexedR1UserPrompt(resumeText), 600, { timeoutMs: 240000 });
+                        parsed = finalizeIndexedR1(extractJSONLoose(raw) || {}, resumeText);
+                    }
+                    if (!isUsableR1Info(parsed)) throw new Error('R1 输出缺少有效经历和核心字段');
+                    await writeResumeR1Cache(resumeId, parsed, Date.now() - startedAt, R1_CACHE_PROMPT_VERSION);
+                    return parsed;
+                });
+                var preprocessSource = r1Shared.shared ? 'singleflight' : (r1Shared.info.r1ExtractionMode === 'db-structured-v1' ? 'db-structured' : 'live');
+                console.log('[r1_preprocess] ok resume_id=' + resumeId + ' source=' + preprocessSource + ' elapsed_ms=' + (Date.now() - startedAt));
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+                return res.end(JSON.stringify({
+                    ok: true,
+                    resumeId: resumeId,
+                    source: preprocessSource,
+                    cached: r1Shared.shared,
+                    forced: force,
+                    elapsedMs: Date.now() - startedAt,
+                    promptVersion: R1_CACHE_PROMPT_VERSION,
+                    r1Info: includeInfo ? (r1Shared.info || {}) : undefined,
+                }));
+            })().catch(e => {
+                console.error('[r1_preprocess] failed:', e.message);
+                res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ ok: false, error: e.message }));
+            });
+        });
+        req.on('error', e => {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: e.message }));
+        });
+        return;
+    }
+
     // ========== 静态资源: style.css / fonts/* ==========
     if (req.method === 'GET' && (req.url === '/style.css' || req.url.startsWith('/fonts/'))) {
         try {
@@ -428,6 +1557,11 @@ const server = http.createServer((req, res) => {
 
 
     // ========== API: 实时监控数据 ==========
+    if (req.method === 'GET' && req.url === '/api/scoring-concurrency') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+        return res.end(JSON.stringify(Object.assign({}, scoringConcurrencyState, gpuScheduler.status(), directVllmSemaphore.stats())));
+    }
+
     if (req.method === 'GET' && req.url === '/api/monitor') {
         try {
             var gpu = { util: 0, memUsed: 0, memFree: 0, temp: 0, power: 0 };
@@ -444,7 +1578,7 @@ const server = http.createServer((req, res) => {
 
             var history = [];
             try {
-                var vllmLog = execSync('tail -100 /root/vLLM/vllm.log', { timeout: 3000 }).toString();
+                var vllmLog = execSync('tail -100 ' + JSON.stringify(VLLM_LOG_PATH), { timeout: 3000 }).toString();
                 var lines = vllmLog.split('\n');
                 for (var i = 0; i < lines.length; i++) {
                     var line = lines[i];
@@ -466,10 +1600,17 @@ const server = http.createServer((req, res) => {
             var now = history.length > 0 ? history[history.length - 1] : { prompt: 0, gen: 0, running: 0, waiting: 0, kvCache: 0, prefixHit: 0 };
 
             res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
-            return res.end(JSON.stringify({ gpu: gpu, now: now, history: history.slice(-40) }));
+            return res.end(JSON.stringify({
+                gpu: gpu,
+                now: now,
+                history: history.slice(-40),
+                scoringConcurrency: Object.assign({}, scoringConcurrencyState, gpuScheduler.status(), directVllmSemaphore.stats())
+            }));
         } catch (e) {
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ error: String(e) }));
+            console.error('[api/monitor] failed:', e);
+            if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' });
+            if (!res.writableEnded) return res.end(JSON.stringify({ error: String(e) }));
+            return;
         }
     }
 
@@ -512,6 +1653,314 @@ const server = http.createServer((req, res) => {
             res.writeHead(500, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: e.message }));
         });
+        return;
+    }
+
+    // ========== 提示词规则统一管理 ==========
+    if (req.method === 'GET' && req.url === '/api/prompt-rules') {
+        (async () => {
+            try {
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+                return res.end(JSON.stringify(await buildPromptRulesListWithNexis()));
+            } catch (e) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ error: '提示词规则读取失败: ' + e.message }));
+            }
+        })();
+        return;
+    }
+
+    if (req.method === 'POST' && req.url === '/api/prompt-rules') {
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => {
+            try {
+                const r = JSON.parse(body || '{}');
+                const id = String(r.id || '').trim();
+                if (!id || /[^a-zA-Z0-9_.-]/.test(id)) throw new Error('id 只能包含字母、数字、点、下划线和短横线');
+                if (['parse.rules','scoring.system_prompt','scoring.rules'].includes(id)) throw new Error('内置文件型提示词不能通过新增创建');
+                var registry = loadPromptRules();
+                if (registry.prompts[id]) throw new Error('提示词 ID 已存在');
+                registry.prompts[id] = { id: id, module: r.module || 'custom', name: r.name || id, role: r.role || 'system', scope: r.scope || '自定义', enabled: r.enabled !== false, core: false, description: r.description || '', content: r.content || '', default_content: r.default_content || r.content || '' };
+                savePromptRules(registry);
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ message: '提示词已新增', id: id }));
+            } catch (e) { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: e.message })); }
+        });
+        return;
+    }
+
+    if (req.method === 'POST' && req.url.startsWith('/api/prompt-rules/') && req.url.endsWith('/reset')) {
+        const id = decodeURIComponent(req.url.replace('/api/prompt-rules/', '').replace('/reset', ''));
+        try {
+            var registry = loadPromptRules();
+            var p = registry.prompts[id];
+            if (!p) throw new Error('提示词不存在');
+            p.content = p.default_content || '';
+            p.enabled = true;
+            savePromptRules(registry);
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            return res.end(JSON.stringify({ message: '已恢复默认', id: id }));
+        } catch (e) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: e.message })); }
+    }
+
+    if (req.method === 'PUT' && req.url.startsWith('/api/prompt-rules/')) {
+        const id = decodeURIComponent(req.url.split('/').pop());
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => { (async () => {
+            try {
+                const r = JSON.parse(body || '{}');
+                if (id === 'parse.rules') {
+                    var parseRules = readJsonFileSafe(PARSE_RULES_PATH);
+                    parseRules.rules = String(r.content || '');
+                    if (r.enabled !== undefined) parseRules.enabled = r.enabled !== false;
+                    parseRules.updated_at = new Date().toISOString().replace('Z', '+08:00');
+                    backupFileSafe(PARSE_RULES_PATH);
+                    fs.writeFileSync(PARSE_RULES_PATH, JSON.stringify(parseRules, null, 2), 'utf8');
+                } else if (id === 'scoring.system_prompt' || id === 'scoring.rules') {
+                    var scoring = readJsonFileSafe(SCORING_RULES_PATH);
+                    if (id === 'scoring.system_prompt') scoring.system_prompt = String(r.content || '');
+                    else scoring.rules = String(r.content || '');
+                    if (r.enabled !== undefined) scoring.enabled = r.enabled !== false;
+                    scoring.updated_at = new Date().toISOString().replace('Z', '+08:00');
+                    backupFileSafe(SCORING_RULES_PATH);
+                    fs.writeFileSync(SCORING_RULES_PATH, JSON.stringify(scoring, null, 2), 'utf8');
+                } else if (id.indexOf('nexisos.') === 0) {
+                    var nid = id.replace('nexisos.', '');
+                    await mysqlPool.execute('UPDATE prompt_template SET name=?, description=?, category=?, content=?, status=?, update_time=NOW() WHERE id=?', [r.name || '', r.description || '', (r.module || '').replace(/^nexisos:/, '') || '', String(r.content || ''), r.enabled === false ? 1 : 0, nid]);
+                } else {
+                    var registry = loadPromptRules();
+                    var p = registry.prompts[id];
+                    if (!p) throw new Error('提示词不存在');
+                    ['name','module','role','scope','description'].forEach(function(k) { if (r[k] !== undefined) p[k] = String(r[k] || ''); });
+                    if (r.content !== undefined) p.content = String(r.content || '');
+                    if (r.enabled !== undefined) p.enabled = r.enabled !== false;
+                    savePromptRules(registry);
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ message: '提示词已保存', id: id }));
+            } catch (e) { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: e.message })); }
+        })(); });
+        return;
+    }
+
+    if (req.method === 'DELETE' && req.url.startsWith('/api/prompt-rules/')) {
+        const id = decodeURIComponent(req.url.split('/').pop());
+        (async () => {
+            try {
+                if (['parse.rules','scoring.system_prompt','scoring.rules'].includes(id)) throw new Error('核心文件型提示词不可删除');
+                if (id.indexOf('nexisos.') === 0) {
+                    await mysqlPool.execute('UPDATE prompt_template SET status=1, update_time=NOW() WHERE id=?', [id.replace('nexisos.', '')]);
+                    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                    return res.end(JSON.stringify({ message: 'NexisOS 提示词已禁用', id: id }));
+                }
+                var registry = loadPromptRules();
+                var p = registry.prompts[id];
+                if (!p) throw new Error('提示词不存在');
+                if (p.core) throw new Error('核心提示词不可删除，请使用恢复默认');
+                delete registry.prompts[id];
+                savePromptRules(registry);
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                return res.end(JSON.stringify({ message: '提示词已删除', id: id }));
+            } catch (e) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: e.message })); }
+        })();
+        return;
+    }
+
+    // ========== Hard Rules 管理（DB落库） ==========
+    if (req.method === 'GET' && req.url.startsWith('/api/hard-rules')) {
+        const u = new URL(req.url, 'http://localhost');
+        const projectId = u.searchParams.get('projectId') || '';
+        const enabled = u.searchParams.get('enabled') || '';
+        (async () => {
+            try {
+                await ensureHardRulesTable();
+                let sql = 'SELECT id, enabled, scope_type, project_id, project_name, name, description, rule_type, max_score, priority, condition_json, reason, created_at, updated_at FROM scoring_hard_rules WHERE 1=1';
+                const args = [];
+                if (projectId) { sql += ' AND project_id=?'; args.push(projectId); }
+                if (enabled !== '') { sql += ' AND enabled=?'; args.push(enabled === '1' || enabled === 'true' ? 1 : 0); }
+                sql += ' ORDER BY enabled DESC, priority ASC, updated_at DESC LIMIT 500';
+                const [rows] = await mysqlPool.execute(sql, args);
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+                res.end(JSON.stringify({ data: rows }));
+            } catch (e) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'hard rules 查询失败: ' + e.message }));
+            }
+        })();
+        return;
+    }
+
+    if (req.method === 'POST' && req.url === '/api/hard-rules/seed-pct') {
+        (async () => {
+            try {
+                await ensureHardRulesTable();
+                const pid = '2028812822480199681';
+                const pname = 'PCT总监';
+                const seeds = [
+                    { name: 'PCT总监-职级不足封顶', max_score: 69, priority: 10, reason: 'JD要求总监，候选人仅经理/高级经理/执行层时封顶', condition_json: { all: [ { field: 'jdText', containsAny: ['总监','Director','PCT'] }, { field: 'candidate', containsAny: ['经理','高级经理','产品经理','GTM经理','市场经理','区域经理','传播经理'] }, { field: 'candidate', notContainsAny: ['总监','Director','Head','负责人','业务负责人','产品线负责人'] } ] } },
+                    { name: 'PCT总监-消费电子产品不匹配', max_score: 59, priority: 20, reason: '手机/智慧屏/消费电子主线不等于汽车产品营销', condition_json: { all: [ { field: 'jdText', containsAny: ['汽车产品营销','PCT','总监'] }, { field: 'candidate', containsAny: ['手机','智慧屏','平板','消费电子','终端'] }, { field: 'candidate', notContainsAny: ['汽车','车型','新能源车','智能汽车','整车','座舱'] } ] } },
+                    { name: 'PCT总监-执行型营销职责封顶', max_score: 69, priority: 30, reason: '产品手册/竞品/上市支持/KOL/PR/培训等执行型职责不足以匹配总监岗', condition_json: { all: [ { field: 'jdText', containsAny: ['PCT','总监'] }, { field: 'candidate', containsAny: ['产品手册','竞品分析','上市支持','KOL','PR','培训','传播执行','区域市场活动','流程体系'] }, { field: 'candidate', notContainsAny: ['总监','Director','Head','负责人','owner','预算','团队管理'] } ] } }
+                ];
+                for (const s of seeds) {
+                    await mysqlPool.execute('INSERT INTO scoring_hard_rules (enabled, scope_type, project_id, project_name, name, rule_type, max_score, priority, condition_json, reason) VALUES (1,?,?,?,?,?,?,?,CAST(? AS JSON),?)', ['project', pid, pname, s.name, 'score_cap', s.max_score, s.priority, JSON.stringify(s.condition_json), s.reason]);
+                }
+                await refreshDbHardRules();
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ message: 'PCT hard rules seeded', count: seeds.length }));
+            } catch (e) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'seed failed: ' + e.message }));
+            }
+        })();
+        return;
+    }
+
+    if (req.method === 'POST' && req.url === '/api/hard-rules') {
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => { (async () => {
+            try {
+                const r = JSON.parse(body);
+                await ensureHardRulesTable();
+                await mysqlPool.execute('INSERT INTO scoring_hard_rules (enabled, scope_type, project_id, project_name, name, description, rule_type, max_score, priority, condition_json, reason) VALUES (?,?,?,?,?,?,?,?,?,CAST(? AS JSON),?)', [r.enabled === false ? 0 : 1, r.scope_type || 'project', r.project_id || r.projectId || null, r.project_name || r.projectName || '', r.name || '未命名规则', r.description || '', r.rule_type || 'score_cap', Number(r.max_score || r.maxScore || 0), Number(r.priority || 100), JSON.stringify(r.condition_json || r.condition || {}), r.reason || '']);
+                await refreshDbHardRules();
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ message: '保存成功' }));
+            } catch (e) { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: '保存失败: ' + e.message })); }
+        })(); });
+        return;
+    }
+
+    if (req.method === 'PUT' && req.url.startsWith('/api/hard-rules/')) {
+        const id = req.url.split('/').pop();
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => { (async () => {
+            try {
+                const r = JSON.parse(body);
+                await mysqlPool.execute('UPDATE scoring_hard_rules SET enabled=?, scope_type=?, project_id=?, project_name=?, name=?, description=?, rule_type=?, max_score=?, priority=?, condition_json=CAST(? AS JSON), reason=? WHERE id=?', [r.enabled === false || r.enabled === 0 ? 0 : 1, r.scope_type || 'project', r.project_id || r.projectId || null, r.project_name || r.projectName || '', r.name || '未命名规则', r.description || '', r.rule_type || 'score_cap', Number(r.max_score || r.maxScore || 0), Number(r.priority || 100), JSON.stringify(r.condition_json || r.condition || {}), r.reason || '', id]);
+                await refreshDbHardRules();
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ message: '更新成功' }));
+            } catch (e) { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: '更新失败: ' + e.message })); }
+        })(); });
+        return;
+    }
+
+    if (req.method === 'DELETE' && req.url.startsWith('/api/hard-rules/')) {
+        const id = req.url.split('/').pop();
+        (async () => {
+            try {
+                await mysqlPool.execute('UPDATE scoring_hard_rules SET enabled=0 WHERE id=?', [id]);
+                await refreshDbHardRules();
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ message: '已禁用' }));
+            } catch (e) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: '禁用失败: ' + e.message })); }
+        })();
+        return;
+    }
+
+    // ========== 主线评分规则配置（热加载） ==========
+    if (req.method === 'GET' && req.url === '/api/main-pipeline-rules') {
+        try {
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+            return res.end(JSON.stringify({ rules: loadMainPipelineRules(), defaults: defaultMainPipelineRules() }));
+        } catch (e) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: '主线规则读取失败: ' + e.message }));
+        }
+    }
+
+    if (req.method === 'PUT' && req.url === '/api/main-pipeline-rules') {
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => {
+            try {
+                const update = JSON.parse(body);
+                const saved = saveMainPipelineRules(update.rules || update);
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ message: '主线规则保存成功', rules: saved }));
+            } catch (e) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: '主线规则保存失败: ' + e.message }));
+            }
+        });
+        return;
+    }
+
+    // ========== 规则总览（只读，用于系统设置展示） ==========
+    if (req.method === 'GET' && req.url === '/api/rule-overview') {
+        (async () => {
+            try {
+                var scoring = {};
+                var parseRules = {};
+                var feedbackRules = {};
+                try { scoring = JSON.parse(fs.readFileSync(SCORING_RULES_PATH, 'utf8')); } catch(e) { scoring = {}; }
+                try { parseRules = JSON.parse(fs.readFileSync(PARSE_RULES_PATH, 'utf8')); } catch(e) { parseRules = {}; }
+                try { feedbackRules = JSON.parse(fs.readFileSync(FEEDBACK_RULES_PATH, 'utf8')); } catch(e) { feedbackRules = {}; }
+
+                const [rows] = await mysqlPool.execute(
+                    'SELECT category, key_name, value_text, sort_order FROM ' + SEMANTIC_MAPPINGS_TABLE + ' ORDER BY category, key_name, sort_order'
+                );
+                const grouped = {};
+                rows.forEach(function(r) {
+                    const k = r.category + '::' + r.key_name;
+                    if (!grouped[k]) grouped[k] = { category: r.category, key_name: r.key_name, values: [] };
+                    grouped[k].values.push(r.value_text);
+                });
+                const semanticMappings = Object.keys(grouped).sort().map(function(key) { return grouped[key]; });
+                const semanticLevelMappings = semanticMappings.filter(function(item) { return item.category === 'level'; });
+
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+                res.end(JSON.stringify({
+                    scoringRules: {
+                        version: scoring.version || '',
+                        updated_at: scoring.updated_at || scoring.updated || '',
+                        enabled: scoring.enabled !== false,
+                        rules_length: (scoring.rules || '').length,
+                        system_prompt_length: (scoring.system_prompt || '').length,
+                        rules: scoring.rules || '',
+                        system_prompt: scoring.system_prompt || ''
+                    },
+                    parseRules: {
+                        version: parseRules.version || '',
+                        updated_at: parseRules.updated_at || parseRules.updated || '',
+                        enabled: parseRules.enabled !== false,
+                        rules_length: (parseRules.rules || '').length,
+                        rules: parseRules.rules || ''
+                    },
+                    feedbackRules: {
+                        version: feedbackRules.version || '',
+                        updated_at: feedbackRules.updated_at || feedbackRules.updated || '',
+                        project_count: Object.keys(feedbackRules.projects || {}).length,
+                        projects: Object.keys(feedbackRules.projects || {}).sort().map(function(pid) {
+                            const p = feedbackRules.projects[pid] || {};
+                            return {
+                                projectId: pid,
+                                projectName: p.projectName || '',
+                                scoreCaps: (p.scoreCaps || []).map(function(cap) {
+                                    return {
+                                        name: cap.name || '',
+                                        maxScore: cap.maxScore,
+                                        evidence: cap.evidence || '',
+                                        reason: cap.reason || ''
+                                    };
+                                })
+                            };
+                        })
+                    },
+                    rankRules: buildRankRulesOverview(),
+                    mainPipelineRules: loadMainPipelineRules(),
+                    semanticMappings: semanticMappings,
+                    semanticLevelMappings: semanticLevelMappings
+                }));
+            } catch (e) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: '规则总览读取失败: ' + e.message }));
+            }
+        })();
         return;
     }
 
@@ -892,7 +2341,7 @@ const server = http.createServer((req, res) => {
         return;
     }
 
-    // ========== 职能分析（ChromaDB召回 + LLM判断） ==========
+    // ========== 职能分析（向量召回 + LLM判断） ==========
     if (req.method === 'POST' && req.url === '/api/function-search') {
         let body = '';
         req.on('data', chunk => body += chunk);
@@ -973,15 +2422,13 @@ const server = http.createServer((req, res) => {
                 }
 
                 var searchQuery = extractSearchQuery(query);
-                var resumeSummary = extractResumeSummary(query);
-
-                // Step 1: ChromaDB 召回 Top 20
+                // Zvec 召回、按职能路径去重，再由 BGE Reranker 返回 Top 3
                 const ragPayload = JSON.stringify({
                     collection: 'function_labels',
                     query: searchQuery,
                     top_k: 20,
                     rerank: true,
-                    rerank_top_k: 20,
+                    rerank_top_k: 3,
                 });
 
                 const ragUrl = new URL(RAG_BASE + '/search');
@@ -1004,103 +2451,15 @@ const server = http.createServer((req, res) => {
                                 return res.end(JSON.stringify({ query, search_query: searchQuery, results: [], total: 0, elapsed_ms: ragData.elapsed_ms || 0 }));
                             }
 
-                            // Step 2: LLM 从候选中选 Top 5
-                            var candidateList = candidates.map(function(c, i) {
-                                var m = c.metadata || {};
-                                return (i+1) + '. ' + (m.function_path || c.document);
-                            }).join('\n');
-
-                            var llmPrompt = '你是职能匹配专家。根据简历信息，从以下候选职能中选出最匹配的Top 5。\n\n';
-                            llmPrompt += '【简历信息】\n' + resumeSummary + '\n\n';
-                            llmPrompt += '【候选职能列表】\n' + candidateList + '\n\n';
-                            llmPrompt += '严格按以下JSON格式输出，不要解释：\n';
-                            llmPrompt += '{"matches":[{"rank":1,"candidate_index":1,"confidence":"high","reason":"一句话理由"},...]}';
-
-                            var llmPayload = JSON.stringify({
-                                model: MODEL,
-                                messages: [{ role: 'user', content: llmPrompt }],
-                                stream: false,
-                                max_tokens: 500,
-                                temperature: 0.1,
-                                chat_template_kwargs: { enable_thinking: false },
-                            });
-
-                            var llmUrl = new URL(VLLM_BASE + '/v1/chat/completions');
-                            var llmReq = http.request({
-                                hostname: llmUrl.hostname,
-                                port: llmUrl.port,
-                                path: llmUrl.pathname,
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(llmPayload) }
-                            }, (llmRes) => {
-                                let llmBody = '';
-                                llmRes.on('data', chunk => llmBody += chunk);
-                                llmRes.on('end', () => {
-                                    try {
-                                        var llmData = JSON.parse(llmBody);
-                                        var llmContent = (llmData.choices && llmData.choices[0] && llmData.choices[0].message && llmData.choices[0].message.content) || '';
-
-                                        var llmMatches = [];
-                                        try {
-                                            var jsonMatch = llmContent.match(/\{[\s\S]*\}/);
-                                            if (jsonMatch) {
-                                                var parsed = JSON.parse(jsonMatch[0]);
-                                                llmMatches = parsed.matches || [];
-                                            }
-                                        } catch(e) {}
-
-                                        var finalResults = [];
-                                        var usedIndices = new Set();
-                                        llmMatches.forEach(function(match) {
-                                            var idx = (match.candidate_index || match.rank || 1) - 1;
-                                            if (idx >= 0 && idx < candidates.length && !usedIndices.has(idx)) {
-                                                usedIndices.add(idx);
-                                                var c = candidates[idx];
-                                                finalResults.push({
-                                                    id: c.id, document: c.document, metadata: c.metadata,
-                                                    score: c.score, rerank_score: c.rerank_score,
-                                                    llm_rank: match.rank || finalResults.length + 1,
-                                                    llm_confidence: match.confidence || 'medium',
-                                                    llm_reason: match.reason || '',
-                                                });
-                                            }
-                                        });
-                                        for (var i = 0; i < candidates.length && finalResults.length < 5; i++) {
-                                            if (!usedIndices.has(i)) {
-                                                var c = candidates[i];
-                                                finalResults.push({
-                                                    id: c.id, document: c.document, metadata: c.metadata,
-                                                    score: c.score, rerank_score: c.rerank_score,
-                                                    llm_rank: finalResults.length + 1,
-                                                    llm_confidence: 'low', llm_reason: '向量检索补充',
-                                                });
-                                            }
-                                        }
-
-                                        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-                                        res.end(JSON.stringify({
-                                            query, search_query: searchQuery,
-                                            results: finalResults.slice(0, 5),
-                                            total: finalResults.length,
-                                            elapsed_ms: ragData.elapsed_ms || 0,
-                                            llm_raw: llmContent,
-                                        }));
-                                    } catch(e) {
-                                        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-                                        ragData.search_query = searchQuery;
-                                        ragData.results = candidates.slice(0, 5);
-                                        res.end(JSON.stringify(ragData));
-                                    }
-                                });
-                            });
-                            llmReq.on('error', () => {
-                                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-                                ragData.search_query = searchQuery;
-                                ragData.results = candidates.slice(0, 5);
-                                res.end(JSON.stringify(ragData));
-                            });
-                            llmReq.write(llmPayload);
-                            llmReq.end();
+                            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                            res.end(JSON.stringify({
+                                query,
+                                search_query: searchQuery,
+                                results: candidates.slice(0, 3),
+                                total: Math.min(candidates.length, 3),
+                                elapsed_ms: ragData.elapsed_ms || 0,
+                                rank_source: 'zvec+bge-reranker',
+                            }));
 
                         } catch (e) {
                             res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -1204,7 +2563,7 @@ const server = http.createServer((req, res) => {
         req.on('data', chunk => body += chunk);
         req.on('end', () => {
             try {
-                const { jdText, resumeText, resumeInfo, rules, targetCompanies, thinking, temperature, max_tokens } = JSON.parse(body);
+                const { jdText, resumeText, resumeInfo, rules, targetCompanies, thinking, temperature, max_tokens, resumeId, resume_id, projectId } = JSON.parse(body);
                 if (!jdText || !resumeText) {
                     res.writeHead(400, { 'Content-Type': 'application/json' });
                     return res.end(JSON.stringify({ error: 'jdText 和 resumeText 不能为空' }));
@@ -1222,7 +2581,7 @@ const server = http.createServer((req, res) => {
                 }
 
                 function callModelNonStream(sysPrompt, userPrompt, maxTok) {
-                    return new Promise((resolve, reject) => {
+                    return directVllmSemaphore.run(() => new Promise((resolve, reject) => {
                         // maxTok 为该轮的精准上限（已含20%预留），用户传入的 max_tokens 优先
                         const roundCap = maxTok || 2048;
                         const payload = {
@@ -1253,7 +2612,7 @@ const server = http.createServer((req, res) => {
                         llmReq.on('error', reject);
                         llmReq.write(payloadStr);
                         llmReq.end();
-                    });
+                    }));
                 }
 
                 function extractJSON(text) {
@@ -1305,17 +2664,21 @@ const server = http.createServer((req, res) => {
                     '【产品方向边界】\n' +
                     '- 同一大方向（汽车域内）：三电/电驱/电控/电源/车载电子；机器人域：本体/控制器/伺服/减速器；半导体域：前道/后道/封测\n' +
                     '- 不同方向（必判 Mismatch）：底盘≠三电、自动驾驶≠通用软件、汽车电子≠消费电子、工业电源≠车载电源\n' +
+                    '- 半导体细分必须严格区分：光刻工艺≠PIE/良率整合/封装/键合/薄膜/刻蚀/泛制程；6/8寸光刻≠纯12寸经验\n' +
                     '- 仅提及产品名而无对应工作内容 → 视为不匹配；目标公司+职位完全对应时可适度放宽推理\n' +
                     '- 禁止仅靠关键词判定匹配；可结合公司业务/客户/供应商合理推断，但不得超出合理范围\n' +
+                    '产品关系 relation 只能是 exact/adjacent/broad_only/different/unknown；JD明确必须项缺少直接证据时写入 product.missingMustHave。\n' +
                     '产品评分：产品主线+有工作内容+行业匹配=20；产品+工作内容+行业不匹配=10；行业匹配+仅提及=5；不匹配=0。多产品扣分：1条不扣；2条-5；≥3条-10。连续性：近1年主线不扣；新切入-5；跨域-10。\n\n' +
                     '【职能分类边界（跨大类必判 Mismatch）】\n' +
                     '- 研发类：软件/硬件/系统/测试/仿真/算法/机械结构\n' +
                     '- To C 营销类：区域销售/渠道管理/产品规划/产品营销/用户运营\n' +
                     '- 职能类：HR/财务/行政（单独分类，不与研发、营销混淆）\n' +
                     '- 研发内部细分错配（如硬件≠软件、测试≠算法）最高计 10 分（Partial）\n' +
+                    '- 光刻岗位必须区分：光刻工艺开发/维护/Track/曝光/Overlay/CD 可匹配；PIE整合、良率、封装、键合、质量、泛设备维护不是光刻主责。\n' +
+                    '职能关系 relation 只能是 exact/adjacent/broad_only/different/unknown；JD明确必须项缺少直接证据时写入 function.missingMustHave。\n' +
                     '职能评分：主线职能完全匹配=20；相邻职能=10；次要参与=5；边缘/无关=0。\n\n' +
                     '【主线规则】非主线经历（篇幅<50% 或非核心职责或近 3 年时长<60%）最高计 10 分；边缘经历（占比<20% 或辅助角色）计 0 分。\n' +
-                    '输出格式：{"product":{"productScore":分,"matchLevel":"Match/Partial/Mismatch","reasoning":"20字内依据","multiProductDeduct":扣分,"continuityDeduct":扣分},"function":{"functionScore":分,"matchLevel":"Match/Partial/Mismatch","reasoning":"20字内依据"}}';
+                    '输出格式：{"product":{"productScore":分,"matchLevel":"Match/Partial/Mismatch","relation":"exact/adjacent/broad_only/different/unknown","mismatchType":"none/product_boundary/missing_must_have/insufficient_evidence/non_mainline","missingMustHave":[],"evidence":"简短证据","reasoning":"20字内依据","multiProductDeduct":扣分,"continuityDeduct":扣分},"function":{"functionScore":分,"matchLevel":"Match/Partial/Mismatch","relation":"exact/adjacent/broad_only/different/unknown","mismatchType":"none/function_boundary/missing_must_have/insufficient_evidence/non_mainline","missingMustHave":[],"evidence":"简短证据","reasoning":"20字内依据"}}';
 
                 // Step 4: 逐项对比JD要求与候选人信息
                 const SYS4 = '你是简历评估助手。下面给你JD的每条硬性要求和候选人的对应信息，请逐条对比判断是否满足。\n\n' +
@@ -1350,20 +2713,48 @@ const server = http.createServer((req, res) => {
 
                     // Round 1
                     sendEvent('step', { step: 1, name: '简历信息提取', status: 'running' });
-                    const info = (resumeInfo && typeof resumeInfo === 'object') ? resumeInfo : extractJSON(await callModelNonStream(SYS1, '提取简历信息：\n\n' + resumeText, 600));
-                    sendEvent('step', { step: 1, name: '简历信息提取', status: 'done', result: info, cached: !!(resumeInfo && typeof resumeInfo === 'object') });
+                    var resumeIdForCache = normalizeResumeIdForCache({ resumeId: resumeId, resume_id: resume_id });
+                    var r1StartTs = Date.now();
+                    var info, r1Source = 'live';
+                    if (resumeInfo && typeof resumeInfo === 'object') {
+                        info = resumeInfo;
+                        r1Source = 'request-cache';
+                    } else if (resumeIdForCache) {
+                        var cachedR1 = await readResumeR1Cache(resumeIdForCache, R1_CACHE_PROMPT_VERSION);
+                        if (cachedR1) {
+                            info = cachedR1.info;
+                            r1Source = 'db-cache';
+                        }
+                    }
+                    if (!info) {
+                        var r1Shared = await runR1Singleflight(resumeIdForCache, async function() {
+                            var parsed = await readStructuredResumeR1(resumeIdForCache, resumeText);
+                            if (!parsed) {
+                                parsed = finalizeIndexedR1(extractJSON(await callModelNonStream(indexedR1SystemPrompt(SYS1), indexedR1UserPrompt(resumeText), 600)) || {}, resumeText);
+                            }
+                            if (!isUsableR1Info(parsed)) throw new Error('R1 输出缺少有效经历和核心字段');
+                            if (resumeIdForCache && isUsableR1Info(parsed)) {
+                                await writeResumeR1Cache(resumeIdForCache, parsed, Date.now() - r1StartTs, R1_CACHE_PROMPT_VERSION);
+                            }
+                            return parsed;
+                        });
+                        info = normalizeResumeInfo(r1Shared.info || {});
+                        r1Source = r1Shared.shared ? 'singleflight' : (info.r1ExtractionMode === 'db-structured-v1' ? 'db-structured' : 'live');
+                    }
+                    sendEvent('step', { step: 1, name: '简历信息提取', status: 'done', result: info, source: r1Source, cached: r1Source !== 'live', elapsedMs: Date.now() - r1StartTs, cachePromptVersion: R1_CACHE_PROMPT_VERSION });
 
                     // Round 2 + 3
                     sendEvent('step', { step: 2, name: '产品匹配判断', status: 'running' });
                     sendEvent('step', { step: 3, name: '职能匹配判断', status: 'running' });
                     var jdDuty = (jdText.match(/工作职责[：:]\s*([\s\S]*?)(?=\n\S|原始要求|【|$)/) || [])[1] || '';
                     var jdRawReq = (jdText.match(/原始要求[：:]\s*([\s\S]*?)(?=\n\S|【|$)/) || [])[1] || '';
+                    info = normalizeResumeInfo(info);
                     var otherProds = (info?.otherProducts || []).join('、');
                     const r23Input = '【JD信息】\nJD产品：' + (jdText.match(/产品[：:]\s*(.+)/)?.[1] || '未知') + '\nJD行业：' + (jdText.match(/行业[：:]\s*(.+)/)?.[1] || '未知') + '\nJD职位：' + (jdText.match(/职位名称[：:]\s*(.+)/)?.[1] || '未知') + '\nJD目标公司：' + (targetCompanies || '无') + '\nJD工作职责：' + (jdDuty || '无') + '\nJD原始要求：' + (jdRawReq || '无') + '\n\n【候选人提取信息】\n行业=' + (info?.industry || '') + '\n主线产品=' + (info?.mainProduct || '') + '\n产品工作内容=' + (info?.mainProductDetail || '') + '\n其他产品=' + (otherProds || '无') + '\n职能=' + (info?.mainFunction || '') + '\n职能内容=' + (info?.mainFunctionDetail || '') + '\n最近公司=' + (info?.latestCompany || '') + '\n最近职位=' + (info?.latestPosition || '') + '\n\n【候选人原始简历（参考，以提取信息为准）】\n' + (resumeText || '').substring(0, 2000);
-                    const r23 = await callModelNonStream(SYS23, r23Input, 560);
+                    const r23 = await callModelNonStream(SYS23, r23Input, 760);
                     const combined23 = extractJSON(r23) || {};
-                    const prod = (combined23.product && typeof combined23.product === 'object') ? combined23.product : (combined23.productScore !== undefined ? combined23 : {});
-                    const func = (combined23.function && typeof combined23.function === 'object') ? combined23.function : (combined23.functionScore !== undefined ? combined23 : {});
+                    const prod = normalizeStructuredMatch((combined23.product && typeof combined23.product === 'object') ? combined23.product : (combined23.productScore !== undefined ? combined23 : {}), 'productScore');
+                    const func = normalizeStructuredMatch((combined23.function && typeof combined23.function === 'object') ? combined23.function : (combined23.functionScore !== undefined ? combined23 : {}), 'functionScore');
                     sendEvent('step', { step: 2, name: '产品匹配判断', status: 'done', result: prod });
                     sendEvent('step', { step: 3, name: '职能匹配判断', status: 'done', result: func });
 
@@ -1460,7 +2851,9 @@ const server = http.createServer((req, res) => {
                     var age = parseFloat(info?.age) || 0;
                     var minAge = parseFloat(jdMinAge) || 0;
                     var maxAge = parseFloat(jdMaxAge) || 99;
-                    var ageMet = age >= minAge && age <= maxAge;
+                    var ageUnderMin = age > 0 && age < minAge;
+                    var ageOverMax = age > maxAge;
+                    var ageMet = !ageUnderMin;
 
                     // 代码级学历匹配
                     var eduMap = {'高中':1,'中专':1,'大专':2,'专科':2,'本科':3,'硕士':4,'博士':5};
@@ -1526,8 +2919,9 @@ const server = http.createServer((req, res) => {
                     if (!hasTargetList) targetMet = true;
 
                     // 代码级产品匹配兜底：目标公司+职能Match → 产品例外计20分
-                    if (targetMet && func?.matchLevel === 'Match') {
+                    if (targetMet && func?.matchLevel === 'Match' && prod?.relation !== 'different' && !(prod?.missingMustHave || []).length) {
                         prod.matchLevel = 'Match';
+                        prod.relation = prod.relation === 'unknown' ? 'exact' : prod.relation;
                         prod.productScore = Math.max(prod?.productScore || 0, 20);
                         console.log('[DEBUG product override] target+func match → product=Match/20');
                     }
@@ -1559,6 +2953,8 @@ const server = http.createServer((req, res) => {
 
                     // 从items中提取缺失项
                     var missingItems = items.filter(function(it) { return it.met === false; }).map(function(it) { return it.name; });
+                    normalizeStringArray(prod?.missingMustHave).forEach(function(it) { if (missingItems.indexOf('产品Must:' + it) < 0) missingItems.push('产品Must:' + it); });
+                    normalizeStringArray(func?.missingMustHave).forEach(function(it) { if (missingItems.indexOf('职能Must:' + it) < 0) missingItems.push('职能Must:' + it); });
 
                     // Gate判定：产品+职能主线
                     // 强Gate规则（scoring_rules v3.0 第2条）：产品/职能任一 Mismatch → 直接 Mismatch 封顶30
@@ -1707,6 +3103,60 @@ const server = http.createServer((req, res) => {
                         }
                     }
 
+                    if (prod?.relation && prod.relation !== 'exact') {
+                        reasons.push('产品关系=' + prod.relation + (prod?.evidence ? '，证据：' + prod.evidence : '') + (prod?.missingMustHave?.length ? '，缺失：' + prod.missingMustHave.join('、') : ''));
+                    }
+                    if (func?.relation && func.relation !== 'exact') {
+                        reasons.push('职能关系=' + func.relation + (func?.evidence ? '，证据：' + func.evidence : '') + (func?.missingMustHave?.length ? '，缺失：' + func.missingMustHave.join('、') : ''));
+                    }
+
+                    var projectProtection = applyProjectScoreProtections(projectId, finalScore, { resumeText: resumeText, info: info, prod: prod, func: func });
+                    if (projectProtection.finalScore > finalScore) {
+                        reasons.push(projectProtection.hits[0].name + '，分数保护到' + projectProtection.finalScore + '分（原' + Math.round(finalScore) + '分）');
+                        finalScore = projectProtection.finalScore;
+                    }
+
+                    var feedbackRuleReview = applyFeedbackHardRules(projectId, {
+                        jdText: jdText,
+                        resumeText: resumeText,
+                        info: info,
+                        prod: prod,
+                        func: func,
+                        mainSummary: ''
+                    });
+                    var genericHighScoreReview = applyGenericHighScoreReview(finalScore, prod, func, missingItems);
+                    var feedbackRuleHits = [];
+                    if (feedbackRuleReview.hits && feedbackRuleReview.hits.length) feedbackRuleHits = feedbackRuleHits.concat(feedbackRuleReview.hits);
+                    if (genericHighScoreReview.hits && genericHighScoreReview.hits.length) feedbackRuleHits = feedbackRuleHits.concat(genericHighScoreReview.hits);
+                    var scoreCap = null;
+                    var scoreCapReason = '';
+                    [feedbackRuleReview, genericHighScoreReview].forEach(function(r) {
+                        if (r && r.scoreCap !== null && r.scoreCap !== undefined) {
+                            if (scoreCap === null || r.scoreCap < scoreCap) {
+                                scoreCap = r.scoreCap;
+                                scoreCapReason = r.scoreCapReason || '';
+                            }
+                        }
+                    });
+                    if (scoreCap !== null && finalScore > scoreCap) {
+                        reasons.push('命中历史反馈/高分审查规则：' + scoreCapReason + '，最终分封顶' + scoreCap + '分（原' + Math.round(finalScore) + '分）');
+                        finalScore = scoreCap;
+                    }
+
+                    var postCapProtection = applyProjectScoreProtections(projectId, finalScore, { resumeText: resumeText, info: info, prod: prod, func: func });
+                    if (postCapProtection.finalScore > finalScore && (scoreCap === null || scoreCap >= 80 || String(scoreCapReason || '').indexOf('高分审查：关键 Must 缺失较多') >= 0)) {
+                        reasons.push(postCapProtection.hits[0].name + '，覆盖通用缺失项封顶，分数保护到' + postCapProtection.finalScore + '分（原' + Math.round(finalScore) + '分）');
+                        finalScore = postCapProtection.finalScore;
+                    }
+
+                    finalScore = Math.max(0, Math.min(100, finalScore));
+                    overallRecommendation = '不需要联系';
+                    if (finalScore >= 80) overallRecommendation = '强烈推荐';
+                    else if (finalScore >= 60) overallRecommendation = '推荐';
+                    else if (finalScore >= 50) overallRecommendation = '需电话确认';
+                    else if (finalScore >= 40) overallRecommendation = '需人工查看';
+                    else if (finalScore >= 20) overallRecommendation = '不建议联系';
+
                     var final = {
                         finalScore: finalScore,
                         baseScore: baseScore,
@@ -1726,7 +3176,14 @@ const server = http.createServer((req, res) => {
                             targetCompanyStatus: targetMet ? 'current' : 'none',
                             preferMet: prefer,
                             jobHoppingStability: hop,
-                            locationMatch: locationMet ? 'exact' : 'mismatch'
+                            locationMatch: locationMet ? 'exact' : 'mismatch',
+                            feedbackRuleHits: feedbackRuleHits,
+                            scoreCap: scoreCap,
+                            scoreCapReason: scoreCapReason,
+                            productRelation: prod?.relation || 'unknown',
+                            functionRelation: func?.relation || 'unknown',
+                            productMissingMustHave: normalizeStringArray(prod?.missingMustHave),
+                            functionMissingMustHave: normalizeStringArray(func?.missingMustHave)
                         }
                     };
                     sendEvent('step', { step: 4, name: '最终评分计算', status: 'done', result: final });
@@ -1735,7 +3192,20 @@ const server = http.createServer((req, res) => {
                     var cleanResult = {
                         finalScore: final.finalScore,
                         reasons: final.reasons,
-                        overallRecommendation: final.overallRecommendation
+                        overallRecommendation: final.overallRecommendation,
+                        structuredMatch: {
+                            productRelation: prod?.relation || 'unknown',
+                            functionRelation: func?.relation || 'unknown',
+                            productMismatchType: prod?.mismatchType || '',
+                            functionMismatchType: func?.mismatchType || '',
+                            productMissingMustHave: normalizeStringArray(prod?.missingMustHave),
+                            functionMissingMustHave: normalizeStringArray(func?.missingMustHave),
+                            productEvidence: prod?.evidence || '',
+                            functionEvidence: func?.evidence || ''
+                        },
+                        feedbackRuleHits: feedbackRuleHits,
+                        scoreCap: scoreCap,
+                        scoreCapReason: scoreCapReason
                     };
                     sendEvent('done', { finalScore: cleanResult });
                     res.end();
@@ -1774,7 +3244,7 @@ const server = http.createServer((req, res) => {
                 }
 
                 function callModelNonStream(sysPrompt, userPrompt, maxTok) {
-                    return new Promise((resolve, reject) => {
+                    return directVllmSemaphore.run(() => new Promise((resolve, reject) => {
                         // maxTok 为该轮的精准上限（已含20%预留），用户传入的 max_tokens 优先
                         const roundCap = maxTok || 2048;
                         const payload = {
@@ -1805,7 +3275,7 @@ const server = http.createServer((req, res) => {
                         llmReq.on('error', reject);
                         llmReq.write(payloadStr);
                         llmReq.end();
-                    });
+                    }));
                 }
 
                 function extractJSON(text) {
@@ -1883,8 +3353,15 @@ const server = http.createServer((req, res) => {
 
                     // Round 1
                     sendEvent('step', { step: 1, name: '简历信息提取', status: 'running' });
-                    const r1 = await callModelNonStream(SYS1, '提取简历信息：\n\n' + resumeText, 600);
-                    const info = extractJSON(r1);
+                    var resumeIdForStructuredR1 = normalizeResumeIdForCache({ resumeId: resumeId, resume_id: resume_id });
+                    var structuredR1 = await readStructuredResumeR1(resumeIdForStructuredR1, resumeText);
+                    var info;
+                    if (structuredR1) {
+                        info = normalizeResumeInfo(structuredR1);
+                    } else {
+                        const r1 = await callModelNonStream(indexedR1SystemPrompt(SYS1), indexedR1UserPrompt(resumeText), 600);
+                        info = normalizeResumeInfo(finalizeIndexedR1(extractJSON(r1), resumeText));
+                    }
                     sendEvent('step', { step: 1, name: '简历信息提取', status: 'done', result: info });
 
                     // Round 2
@@ -2007,7 +3484,9 @@ const server = http.createServer((req, res) => {
                     var age = parseFloat(info?.age) || 0;
                     var minAge = parseFloat(jdMinAge) || 0;
                     var maxAge = parseFloat(jdMaxAge) || 99;
-                    var ageMet = age >= minAge && age <= maxAge;
+                    var ageUnderMin = age > 0 && age < minAge;
+                    var ageOverMax = age > maxAge;
+                    var ageMet = !ageUnderMin;
 
                     // 代码级学历匹配
                     var eduMap = {'高中':1,'中专':1,'大专':2,'专科':2,'本科':3,'硕士':4,'博士':5};
@@ -2303,10 +3782,30 @@ const server = http.createServer((req, res) => {
         req.on('data', chunk => body += chunk);
         req.on('end', () => {
             try {
-                const { jdText, resumeText, rules, targetCompanies, thinking, temperature, max_tokens, r1Result, projectId } = JSON.parse(body);
+                const { jdText, resumeText, rules, targetCompanies, thinking, temperature, max_tokens, r1Result, projectId, resumeId, resume_id } = JSON.parse(body);
                 if (!jdText || !resumeText) {
                     res.writeHead(400, { 'Content-Type': 'application/json' });
                     return res.end(JSON.stringify({ error: 'jdText 和 resumeText 不能为空' }));
+                }
+
+                if (projectId && (resumeId || resume_id)) {
+                    var canaryResumeId = String(resumeId || resume_id);
+                    setImmediate(function() {
+                        readDualAgentCanaryMode(projectId).then(function(mode) {
+                            if (mode !== 'shadow') return null;
+                            return scoreCareerProfileWithAutoProfile({
+                                projectId: String(projectId),
+                                resumeId: canaryResumeId,
+                            });
+                        }).then(function(result) {
+                            if (!result) return;
+                            console.log('[dual-agent-canary] shadow project=' + projectId + ' resume=' + canaryResumeId
+                                + ' score=' + result.agent2.finalScore + ' hard=' + result.agent2.gate.hardGate
+                                + ' direction=' + result.agent2.gate.directionGate + ' agent1=' + result.agent1.status);
+                        }).catch(function(error) {
+                            console.error('[dual-agent-canary] shadow failed project=' + projectId + ' resume=' + canaryResumeId + ': ' + error.message);
+                        });
+                    });
                 }
 
                 // SSE headers
@@ -2321,7 +3820,7 @@ const server = http.createServer((req, res) => {
                 }
 
                 function callModelNonStream(sysPrompt, userPrompt, maxTok) {
-                    return new Promise((resolve, reject) => {
+                    return directVllmSemaphore.run(() => new Promise((resolve, reject) => {
                         const roundCap = maxTok || 2048;
                         const payload = {
                             model: MODEL,
@@ -2351,7 +3850,7 @@ const server = http.createServer((req, res) => {
                         llmReq.on('error', reject);
                         llmReq.write(payloadStr);
                         llmReq.end();
-                    });
+                    }));
                 }
 
                 function extractJSON(text) {
@@ -2416,43 +3915,11 @@ const server = http.createServer((req, res) => {
                     return exps;
                 }
 
-                // ====== SYS1 升级：要 experiences 数组 ======
-                const SYS1 = '你是简历信息提取专家。输出紧凑JSON（无空格无换行），不要额外文字。\n\n' +
-                    '提取要点：\n' +
-                    '- 行业：从公司业务/产品领域推断\n' +
-                    '- mainProduct：最近工作核心产品名，20字内\n' +
-                    '- mainProductDetail：1句话描述产品做什么，50字内\n' +
-                    '- mainFunction：核心职能方向（非Title），15字内\n' +
-                    '- mainFunctionDetail：职能内容+技术栈，50字内\n' +
-                    '- otherProducts：历史其他产品，最多5个\n' +
-                    '- experiences：按时间倒序的工作经历数组，最多5段，每段含：\n' +
-                    '  · company公司名、title职位\n' +
-                    '  · start/end 起止时间(YYYY-MM 格式；end为"至今"也可)\n' +
-                    '  · description 该段工作描述(简历原文摘录，120字内，包含职责动词如"负责/主导/参与"等)\n' +
-                    '- 无法确定填"未知"\n\n' +
-                    'JSON格式：{"industry":"","mainProduct":"","mainProductDetail":"","otherProducts":[],"mainFunction":"","mainFunctionDetail":"","totalYears":0,"age":0,"latestCompany":"","latestPosition":"","education":"","school":"","jobCount":0,"avgTenure":0,"hasGap":false,"spcMention":false,"workLocation":"","willingToRelocate":false,"experiences":[{"company":"","title":"","start":"","end":"","description":""}]}';
-
-                const SYS2_BASE = '你是产品匹配判断专家。\n' +
-                    '【产品方向边界】\n' +
-                    '- 同一大方向：三电/电驱/电控/电源/车载电子；机器人：本体/控制器/伺服/减速器；半导体：前道/后道/封测\n' +
-                    '- 不同方向（必判 Mismatch）：底盘≠三电、自动驾驶≠通用软件、汽车电子≠消费电子、工业电源≠车载电源\n' +
-                    '- 仅提及产品名无对应工作内容 → 不匹配；目标公司+职位完全对应可适度放宽\n' +
-                    '【主线规则】非主线经历（is_main=false）最高 10 分；边缘经历计 0 分\n' +
-                    '【对照表使用】候选人产品名可能与 JD 不同，参考下方对照表\n' +
-                    '\n评分：产品主线+工作内容+行业匹配=20；产品+内容不匹配=10；仅提及=5；不匹配=0\n' +
-                    '多产品：1条不扣；2条-5；≥3条-10。连续性：近1年主线不扣；新切入-5；跨域-10\n' +
-                    '输出JSON（reasoning限20字）：{"productScore":分,"matchLevel":"Match/Partial/Mismatch","reasoning":"简短依据","multiProductDeduct":扣分,"continuityDeduct":扣分}';
-
-                const SYS3_BASE = '你是职能匹配判断专家。\n' +
-                    '【职能分类边界（跨大类必判 Mismatch）】\n' +
-                    '- 研发类：软件/硬件/系统/测试/仿真/算法/机械结构\n' +
-                    '- To C 营销类：区域销售/渠道管理/产品规划/产品营销/用户运营\n' +
-                    '- 职能类：HR/财务/行政（不与研发、营销混淆）\n' +
-                    '- 研发内部错配（硬件≠软件、测试≠算法）最高 10 分\n' +
-                    '【主线规则】非主线经历不得标 Match，最高 10 分\n' +
-                    '【对照表使用】参考下方对照表判断相邻职能\n' +
-                    '\n评分：主线职能完全匹配=20；相邻=10；次要参与=5；边缘=0\n' +
-                    '输出JSON（reasoning限20字）：{"functionScore":分,"matchLevel":"Match/Partial/Mismatch","reasoning":"简短依据"}';
+                // ====== 可配置提示词：R1/R2/R3 主体从 prompt_rules.json 读取，缺失时用默认兜底 ======
+                const promptRulesForScore = loadPromptRules();
+                const SYS1 = indexedR1SystemPrompt(getPromptRuleContent('score_layered.r1.system', SCORE_LAYERED_R1_PROMPT_DEFAULT, promptRulesForScore));
+                const SYS2_BASE = getPromptRuleContent('score_layered.r2.system', SCORE_LAYERED_R2_PROMPT_DEFAULT, promptRulesForScore);
+                const SYS3_BASE = getPromptRuleContent('score_layered.r3.system', SCORE_LAYERED_R3_PROMPT_DEFAULT, promptRulesForScore);
 
                 (async () => {
                     // 预加载语义对照
@@ -2466,16 +3933,36 @@ const server = http.createServer((req, res) => {
                     // === R1: 简历抽取（带 experiences）===
                     sendEvent('step', { step: 1, name: '简历信息提取', status: 'running' });
                     var r1StartTs = Date.now();
-                    var info, r1Source;
+                    var info, r1Source = 'live';
+                    var resumeIdForCache = normalizeResumeIdForCache({ resumeId: resumeId, resume_id: resume_id });
                     if (r1Result && typeof r1Result === 'object') {
-                        // 旁路: 用预先计算好的 R1 结果, 跳过 LLM 调用
+                        // 旁路: 用请求里传入的 R1 结果, 跳过 DB/LLM
                         info = r1Result;
-                        r1Source = 'cached';
-                    } else {
-                        const r1 = await callModelNonStream(SYS1, '提取简历信息：\n\n' + resumeText, 800);
-                        info = extractJSON(r1) || {};
-                        r1Source = 'live';
+                        r1Source = 'request-cache';
+                    } else if (resumeIdForCache) {
+                        var cachedR1 = await readResumeR1Cache(resumeIdForCache, R1_CACHE_PROMPT_VERSION);
+                        if (cachedR1) {
+                            info = cachedR1.info;
+                            r1Source = 'db-cache';
+                        }
                     }
+                    if (!info) {
+                        var r1Shared = await runR1Singleflight(resumeIdForCache, async function() {
+                            var parsed = await readStructuredResumeR1(resumeIdForCache, resumeText);
+                            if (!parsed) {
+                                const r1 = await callModelNonStream(SYS1, indexedR1UserPrompt(resumeText), 600);
+                                parsed = finalizeIndexedR1(extractJSON(r1) || {}, resumeText);
+                            }
+                            if (!isUsableR1Info(parsed)) throw new Error('R1 输出缺少有效经历和核心字段');
+                            if (resumeIdForCache && isUsableR1Info(parsed)) {
+                                await writeResumeR1Cache(resumeIdForCache, parsed, Date.now() - r1StartTs, R1_CACHE_PROMPT_VERSION);
+                            }
+                            return parsed;
+                        });
+                        info = r1Shared.info || {};
+                        r1Source = r1Shared.shared ? 'singleflight' : (info.r1ExtractionMode === 'db-structured-v1' ? 'db-structured' : 'live');
+                    }
+                    info = normalizeResumeInfo(info);
                     var r1ElapsedMs = Date.now() - r1StartTs;
 
                     // === JS enrich：算 is_main / desc_len / months ===
@@ -2483,7 +3970,7 @@ const server = http.createServer((req, res) => {
                     var mainExps = (info.experiences || []).filter(function(e) { return e.is_main; });
                     var hasMainLine = mainExps.length > 0;
                     console.log('[layered] r1=' + r1Source + ' (' + r1ElapsedMs + 'ms) experiences=' + (info.experiences||[]).length + ' main=' + mainExps.length);
-                    sendEvent('step', { step: 1, name: '简历信息提取', status: 'done', result: info, source: r1Source, elapsedMs: r1ElapsedMs });
+                    sendEvent('step', { step: 1, name: '简历信息提取', status: 'done', result: info, source: r1Source, elapsedMs: r1ElapsedMs, cached: r1Source !== 'live', cachePromptVersion: R1_CACHE_PROMPT_VERSION });
 
                     // 主线摘要供 R2/R3 引用
                     var mainSummary = mainExps.length ? mainExps.map(function(e) {
@@ -2496,15 +3983,24 @@ const server = http.createServer((req, res) => {
                     var jdRawReq = (jdText.match(/原始要求[：:]\s*([\s\S]*?)(?=\n\S|【|$)/) || [])[1] || '';
                     var otherProds = (info?.otherProducts || []).join('、');
                     const r2Input = 'JD产品：' + (jdText.match(/产品[：:]\s*(.+)/)?.[1] || '未知') + '\nJD行业：' + (jdText.match(/行业[：:]\s*(.+)/)?.[1] || '未知') + '\nJD目标公司：' + (targetCompanies || '无') + '\nJD工作职责：' + (jdDuty || '无') + '\nJD原始要求：' + (jdRawReq || '无') + '\n\n【候选人提取信息】\n行业=' + (info?.industry || '') + '\n主线产品=' + (info?.mainProduct || '') + '\n工作内容=' + (info?.mainProductDetail || '') + '\n其他产品=' + (otherProds || '无') + '\n最近公司=' + (info?.latestCompany || '') + '\n最近职位=' + (info?.latestPosition || '') + '\n\n【近3年主线经历(JS判定)】\n' + mainSummary + '\n\n【候选人原始简历(参考)】\n' + (resumeText || '').substring(0, 2000);
-                    const r2 = await callModelNonStream(SYS2, r2Input, 360);
-                    const prod = extractJSON(r2) || {};
-                    sendEvent('step', { step: 2, name: '产品匹配判断', status: 'done', result: prod });
+                    const r2 = await callModelNonStream(SYS2, r2Input, 520);
+                    const prod = normalizeStructuredMatch(extractJSON(r2) || {}, 'productScore');
 
                     // === R3: 职能匹配 ===
                     sendEvent('step', { step: 3, name: '职能匹配判断', status: 'running' });
                     const r3Input = 'JD职位：' + (jdText.match(/职位名称[：:]\s*(.+)/)?.[1] || '未知') + '\nJD职责：' + (jdText.match(/工作职责[：:]\s*(.+)/)?.[1] || '未知') + '\n\n【候选人提取信息】\n职能=' + (info?.mainFunction || '') + '\n职能内容=' + (info?.mainFunctionDetail || '') + '\n职位=' + (info?.latestPosition || '') + '\n\n【近3年主线经历(JS判定)】\n' + mainSummary + '\n\n【候选人原始简历(参考)】\n' + (resumeText || '').substring(0, 2000);
-                    const r3 = await callModelNonStream(SYS3, r3Input, 360);
-                    const func = extractJSON(r3) || {};
+                    const r3 = await callModelNonStream(SYS3, r3Input, 520);
+                    const func = normalizeStructuredMatch(extractJSON(r3) || {}, 'functionScore');
+                    var semiconductorCorrection = applyBroadSemiconductorCorrection({
+                        product: (jdText.match(/产品[：:]\s*(.+)/) || [])[1] || '',
+                        title: (jdText.match(/职位名称[：:]\s*(.+)/) || [])[1] || '',
+                        functionLabel: (jdText.match(/职能[：:]\s*(.+)/) || [])[1] || '',
+                        duty: jdDuty,
+                    }, info, prod, func);
+                    if (semiconductorCorrection.corrections.length) {
+                        console.log('[layered semantic correction] ' + semiconductorCorrection.corrections.join(',') + ' product=' + (info.mainProduct || '') + ' function=' + (info.mainFunction || ''));
+                    }
+                    sendEvent('step', { step: 2, name: '产品匹配判断', status: 'done', result: prod });
                     sendEvent('step', { step: 3, name: '职能匹配判断', status: 'done', result: func });
 
                     // === 非主线封顶 10 分（scoring_rules v3.0 第4条）===
@@ -2523,6 +4019,7 @@ const server = http.createServer((req, res) => {
 
                     // === [R4 砍除] 代码兜底 dim ===
                     sendEvent('step', { step: 4, name: '最终评分计算', status: 'running' });
+                    var mainRules = loadMainPipelineRules();
 
                     var jdIndustry = (jdText.match(/行业[：:]\s*(.+)/) || [])[1] || '';
                     var jdProduct = (jdText.match(/产品[：:]\s*(.+)/) || [])[1] || '';
@@ -2574,25 +4071,27 @@ const server = http.createServer((req, res) => {
                     var expYears = parseFloat(info?.totalYears) || 0;
                     var minExp = parseFloat(jdMinExp) || 0;
                     var maxExp = parseFloat(jdMaxExp) || 99;
-                    // 浮动 ±1 年：边界差距 ≤1 年视为达标，但保留轻扣（铁律8 "酌情放宽"）
+                    // 工作年限：按主线规则配置热加载
                     var expGap = minExp - expYears;          // >0 = 经验不足
                     var expOverGap = expYears - maxExp;      // >0 = 经验超龄
                     var expMet, expPenalty = 0;
-                    if (expGap <= 1 && expOverGap <= 1) {
+                    if (expGap <= mainRules.experience.underGapSoftYears && (!mainRules.experience.overMaxEnabled || expOverGap <= mainRules.experience.overMaxSoftYears)) {
                         expMet = true;
-                        if (expGap > 0 || expOverGap > 0) expPenalty = 3;  // 边界轻扣
-                    } else if (expGap > 1) {
+                        if (expGap > 0 || (mainRules.experience.overMaxEnabled && expOverGap > 0)) expPenalty = mainRules.experience.minorPenalty;
+                    } else if (expGap > mainRules.experience.underGapSoftYears) {
                         expMet = false;
-                        expPenalty = (expGap >= 3) ? 20 : 10;
+                        expPenalty = (expGap >= mainRules.experience.underGapSevereYears) ? mainRules.experience.severeUnderPenalty : mainRules.experience.underPenalty;
                     } else {
-                        expMet = false;                       // 超龄 >1 年
-                        expPenalty = 5;
+                        expMet = !mainRules.experience.overMaxEnabled;
+                        expPenalty = mainRules.experience.overMaxEnabled ? mainRules.experience.overMaxPenalty : 0;
                     }
 
                     var age = parseFloat(info?.age) || 0;
                     var minAge = parseFloat(jdMinAge) || 0;
                     var maxAge = parseFloat(jdMaxAge) || 99;
-                    var ageMet = age >= minAge && age <= maxAge;
+                    var ageUnderMin = age > 0 && age < minAge;
+                    var ageOverMax = age > maxAge;
+                    var ageMet = !ageUnderMin;
 
                     var eduMap = {'高中':1,'中专':1,'大专':2,'专科':2,'本科':3,'硕士':4,'博士':5};
                     var jdEduLevel = eduMap[jdEdu] || 3;
@@ -2638,8 +4137,9 @@ const server = http.createServer((req, res) => {
                     if (!hasTargetList) targetMet = true;
 
                     // 目标公司+职能 Match → 产品例外
-                    if (targetMet && hasTargetList && func?.matchLevel === 'Match') {
+                    if (targetMet && hasTargetList && func?.matchLevel === 'Match' && prod?.relation !== 'different' && !(prod?.missingMustHave || []).length) {
                         prod.matchLevel = 'Match';
+                        prod.relation = prod.relation === 'unknown' ? 'exact' : prod.relation;
                         prod.productScore = Math.max(prod?.productScore || 0, 20);
                     }
                     var positionMetViaFunc = func?.matchLevel === 'Match';
@@ -2662,73 +4162,93 @@ const server = http.createServer((req, res) => {
                     var totalCount = items.length || 1;
                     var mustPct = Math.round(metCount * 100 / totalCount);
                     var missingItems = items.filter(function(it) { return it.met === false; }).map(function(it) { return it.name; });
+                    var structuredMissingMust = [];
+                    normalizeStringArray(prod?.missingMustHave).forEach(function(it) { structuredMissingMust.push('产品Must:' + it); });
+                    normalizeStringArray(func?.missingMustHave).forEach(function(it) { structuredMissingMust.push('职能Must:' + it); });
+                    structuredMissingMust.forEach(function(it) { if (missingItems.indexOf(it) < 0) missingItems.push(it); });
 
                     // ============================================================
                     //  Layer0 首层门槛（四维独立百分制）
                     // ============================================================
                     var prodPct = (prod?.productScore || 0) * 5;   // 20分制 → 百分制
                     var funcPct = (func?.functionScore || 0) * 5;
-                    var rankPct = rankMet ? 100 : (candRankLevel > 0 && jdRankLevel > 0 && candRankLevel >= jdRankLevel - 1 ? 50 : 0);
-                    var industryPct = (prod?.matchLevel === 'Match') ? 100 : (prod?.matchLevel === 'Partial') ? 50 : 0;
-                    var layer0Score = Math.round((prodPct + funcPct + rankPct + industryPct) / 4);
+                    var rankPct = rankMet ? 100 : (candRankLevel === 0 ? mainRules.layer0.rankUnknownPct : (candRankLevel > 0 && jdRankLevel > 0 && candRankLevel >= jdRankLevel - 1 ? mainRules.layer0.rankOneLevelBelowPct : 0));
+                    var candidateIndustryEvidence = [
+                        info?.mainProduct,
+                        info?.mainProductDetail,
+                        ...(Array.isArray(info?.experiences) ? info.experiences.map(function(e) { return e && e.description; }) : [])
+                    ].join(' ');
+                    var industryPct = industryMatchPct(jdIndustry, info?.industry, jdProduct, candidateIndustryEvidence);
+                    var lw = mainRules.layer0.weights || { product: 1, function: 1, rank: 1, industry: 1 };
+                    var layer0Denom = Math.max((lw.product || 0) + (lw.function || 0) + (lw.rank || 0) + (lw.industry || 0), 1);
+                    var layer0Score = Math.round((prodPct * (lw.product || 0) + funcPct * (lw.function || 0) + rankPct * (lw.rank || 0) + industryPct * (lw.industry || 0)) / layer0Denom);
                     console.log('[layered Layer0] prod=' + prodPct + ' func=' + funcPct + ' rank=' + rankPct + ' ind=' + industryPct + ' → ' + layer0Score);
 
                     var gatePath = 'Match', finalScore = 0, reasons = [];
-                    var layer0Pass = layer0Score >= 70;
-                    var layer1Pass = expMet && ageMet && eduMet && rankMet;
+                    var layer0Pass = layer0Score >= mainRules.layer0.threshold;
+                    var layer0Borderline = layer0Score >= (mainRules.layer0.borderlinePartialThreshold || 0);
+                    var layer1Checks = [];
+                    if (mainRules.layer1.requireExperience) layer1Checks.push(expMet);
+                    if (mainRules.layer1.requireAge) layer1Checks.push(ageMet);
+                    if (mainRules.layer1.requireEducation) layer1Checks.push(eduMet);
+                    if (mainRules.layer1.requireRank) layer1Checks.push(rankMet);
+                    var layer1Pass = layer1Checks.every(function(v) { return v === true; });
 
-                    if (!layer0Pass) {
-                        // Layer0 未过 → 锁30
+                    if (!layer0Pass && !layer0Borderline) {
+                        // Layer0 严重未过 → 锁到配置分
                         gatePath = 'Mismatch';
-                        finalScore = 30;
-                        reasons.push('Layer0 首层门槛分仅 ' + layer0Score + '/100（产品' + prodPct + '+职能' + funcPct + '+职级' + rankPct + '+行业' + industryPct + '）<70，锁30分');
+                        finalScore = mainRules.layer0.mismatchScore;
+                        reasons.push('Layer0 首层门槛分仅 ' + layer0Score + '/100（产品' + prodPct + '+职能' + funcPct + '+职级' + rankPct + '+行业' + industryPct + '）<' + (mainRules.layer0.borderlinePartialThreshold || 0) + '，锁' + mainRules.layer0.mismatchScore + '分');
                         if (prodPct < 50) reasons.push('产品方向不匹配（候选人' + (info?.mainProduct || '未知') + ' vs JD ' + (jdProduct || '未知') + '）');
                         if (funcPct < 50) reasons.push('职能方向不匹配（候选人' + (info?.mainFunction || '未知') + ' vs JD ' + (jdTitle || '未知') + '）');
                     } else {
-                        // Layer0 通过，按 Must 满足率定 gate
+                        // Layer0 通过或临界通过，按 Must 满足率定 gate
                         var prodMatch = (prod?.matchLevel === 'Match');
                         var funcMatch = (func?.matchLevel === 'Match');
                         var prodMismatch = (prod?.matchLevel === 'Mismatch');
                         var funcMismatch = (func?.matchLevel === 'Mismatch');
-                        if (prodMismatch || funcMismatch || mustPct < 30) gatePath = 'Mismatch';
-                        else if (mustPct < 60 || !prodMatch || !funcMatch) gatePath = 'Partial';
+                        if (prodMismatch || funcMismatch || mustPct < mainRules.gate.mustMismatchBelowPct) gatePath = 'Mismatch';
+                        else if (!layer0Pass || mustPct < mainRules.gate.partialBelowPct || !prodMatch || !funcMatch) gatePath = 'Partial';
 
                         // baseScore
                         var baseScore = (prod?.productScore || 0) + (func?.functionScore || 0) + dim.continuityScore + dim.educationScore;
 
-                        var deductScore = (gatePath !== 'Mismatch') ? missingItems.length * 3 : 0;
+                        var deductScore = (gatePath !== 'Mismatch') ? missingItems.length * mainRules.missingItems.deductEach : 0;
 
                         // ============================================================
                         //  Layer1 校验 / Layer2 加分
                         // ============================================================
                         var bonusScore = 0;
-                        if (layer1Pass) {
-                            if (targetMet && hasTargetList) bonusScore += 20;
-                            else if (targetMet && !hasTargetList) bonusScore += 10;
-                            if (dim.preferMet === 'all') bonusScore += 10;
-                            else if (dim.preferMet === 'partial') bonusScore += 5;
-                            if (dim.jobHoppingStability === 'stable') bonusScore += 5;
-                            else if (dim.jobHoppingStability === 'normal') bonusScore += 2;
-                            if (prodMatch && funcMatch) bonusScore += 5;
-                            if (locationMet) bonusScore += 5;
+                        if (layer1Pass || !mainRules.layer1.skipBonusWhenFailed) {
+                            if (targetMet && hasTargetList) bonusScore += mainRules.bonus.targetCompanyWithList;
+                            else if (targetMet && !hasTargetList) bonusScore += mainRules.bonus.targetCompanyWithoutList;
+                            if (dim.preferMet === 'all') bonusScore += mainRules.bonus.preferAll;
+                            else if (dim.preferMet === 'partial') bonusScore += mainRules.bonus.preferPartial;
+                            if (dim.jobHoppingStability === 'stable') bonusScore += mainRules.bonus.stable;
+                            else if (dim.jobHoppingStability === 'normal') bonusScore += mainRules.bonus.normalStability;
+                            if (prodMatch && funcMatch) bonusScore += mainRules.bonus.productFunctionBothMatch;
+                            if (locationMet) bonusScore += mainRules.bonus.locationMatch;
                         } else {
-                            reasons.push('Layer1 硬性项未全达标（年限=' + expMet + ' 年龄=' + ageMet + ' 学历=' + eduMet + ' 职级=' + rankMet + '），跳过加分项');
+                            reasons.push('Layer1 硬性项未全达标（年限=' + expMet + ' 年龄=' + ageMet + ' 学历=' + eduMet + ' 职级=' + rankMet + '），按配置跳过加分项');
                         }
 
                         finalScore = baseScore + bonusScore - deductScore - expPenalty;
-                        if (gatePath === 'Partial') finalScore = Math.min(finalScore, 59);
-                        if (gatePath === 'Mismatch') finalScore = Math.min(finalScore, 30);
-                        if (missingItems.length >= 3) finalScore = Math.min(finalScore, 79);
-                        else if (missingItems.length >= 1) finalScore = Math.min(finalScore, 95);
+                        if (gatePath === 'Partial') finalScore = Math.min(finalScore, mainRules.gate.partialCap);
+                        if (gatePath === 'Mismatch') finalScore = Math.min(finalScore, mainRules.gate.mismatchCap);
+                        if (missingItems.length >= 3) finalScore = Math.min(finalScore, mainRules.missingItems.capAtLeastThree);
+                        else if (missingItems.length >= 1) finalScore = Math.min(finalScore, mainRules.missingItems.capAtLeastOne);
 
                         // 主线信息加入原因
                         if (!hasMainLine && (info.experiences || []).length > 0) {
                             reasons.push('近3年无清晰主线经历（experiences=' + info.experiences.length + '段，主线=0），产品/职能分已 cap 10');
                         }
+                        if (!layer0Pass && layer0Borderline) {
+                            reasons.push('Layer0 首层门槛分 ' + layer0Score + '/100 未达' + mainRules.layer0.threshold + '，按临界 Partial 路径评估');
+                        }
                         if (gatePath === 'Mismatch') {
                             if (prodMismatch) reasons.push('产品主线不匹配（' + (info?.mainProduct || '未知') + '≠' + (jdProduct || '未知') + '）');
                             if (funcMismatch) reasons.push('职能主线不匹配（' + (info?.mainFunction || '未知') + '≠' + (jdTitle || '未知') + '）');
-                            if (mustPct < 30) reasons.push('Must满足率仅' + mustPct + '%');
+                            if (mustPct < mainRules.gate.mustMismatchBelowPct) reasons.push('Must满足率仅' + mustPct + '%');
                         } else if (gatePath === 'Partial') {
                             if (prodMatch && !funcMatch) reasons.push('产品匹配，职能仅部分匹配');
                             else if (!prodMatch && funcMatch) reasons.push('职能匹配，产品仅部分匹配');
@@ -2743,6 +4263,21 @@ const server = http.createServer((req, res) => {
                         if (!expMet && expPenalty > 0) {
                             reasons.push('工作年限不达标：JD要求' + minExp + '年，候选人' + expYears + '年，扣' + expPenalty + '分');
                         }
+                        if (ageOverMax) {
+                            reasons.push('候选人年龄' + age + '岁超过JD建议上限' + maxAge + '岁，作为软风险提示，不作为核心匹配不通过');
+                        }
+                    }
+                    if (prod?.relation && prod.relation !== 'exact') {
+                        reasons.push('产品关系=' + prod.relation + (prod?.evidence ? '，证据：' + prod.evidence : '') + (prod?.missingMustHave?.length ? '，缺失：' + prod.missingMustHave.join('、') : ''));
+                    }
+                    if (func?.relation && func.relation !== 'exact') {
+                        reasons.push('职能关系=' + func.relation + (func?.evidence ? '，证据：' + func.evidence : '') + (func?.missingMustHave?.length ? '，缺失：' + func.missingMustHave.join('、') : ''));
+                    }
+
+                    var projectProtection = applyProjectScoreProtections(projectId, finalScore, { resumeText: resumeText, info: info, prod: prod, func: func });
+                    if (projectProtection.finalScore > finalScore) {
+                        reasons.push(projectProtection.hits[0].name + '，分数保护到' + projectProtection.finalScore + '分（原' + Math.round(finalScore) + '分）');
+                        finalScore = projectProtection.finalScore;
                     }
 
                     var feedbackRuleReview = applyFeedbackHardRules(projectId, {
@@ -2772,13 +4307,21 @@ const server = http.createServer((req, res) => {
                         finalScore = scoreCap;
                     }
 
+                    var postCapProtection = applyProjectScoreProtections(projectId, finalScore, { resumeText: resumeText, info: info, prod: prod, func: func });
+                    if (postCapProtection.finalScore > finalScore && (scoreCap === null || scoreCap >= 80 || String(scoreCapReason || '').indexOf('高分审查：关键 Must 缺失较多') >= 0)) {
+                        reasons.push(postCapProtection.hits[0].name + '，覆盖通用缺失项封顶，分数保护到' + postCapProtection.finalScore + '分（原' + Math.round(finalScore) + '分）');
+                        finalScore = postCapProtection.finalScore;
+                    }
+
+                    var positiveSampleProtection = await applyPositiveSampleProtection(projectId, resumeIdForCache || resumeId || resume_id, finalScore, { prod: prod, func: func });
+                    if (positiveSampleProtection.finalScore > finalScore) {
+                        reasons.push(positiveSampleProtection.hits[0].name + '，' + positiveSampleProtection.hits[0].evidence + '，分数保护到' + positiveSampleProtection.finalScore + '分（原' + Math.round(finalScore) + '分）');
+                        feedbackRuleHits = feedbackRuleHits.concat(positiveSampleProtection.hits);
+                        finalScore = positiveSampleProtection.finalScore;
+                    }
+
                     finalScore = Math.max(0, Math.min(100, finalScore));
-                    var overallRecommendation = '不需要联系';
-                    if (finalScore >= 80) overallRecommendation = '强烈推荐';
-                    else if (finalScore >= 60) overallRecommendation = '推荐';
-                    else if (finalScore >= 50) overallRecommendation = '需电话确认';
-                    else if (finalScore >= 40) overallRecommendation = '需人工查看';
-                    else if (finalScore >= 20) overallRecommendation = '不建议联系';
+                    var overallRecommendation = recommendationLabel(finalScore, mainRules);
 
                     var final = {
                         finalScore: finalScore,
@@ -2801,7 +4344,14 @@ const server = http.createServer((req, res) => {
                             feedbackRuleHits: feedbackRuleHits,
                             scoreCap: scoreCap,
                             scoreCapReason: scoreCapReason,
-                            layer0Detail: { product: prodPct, function: funcPct, rank: rankPct, industry: industryPct }
+                            mainPipelineRulesVersion: mainRules.version,
+                            layer0Detail: { product: prodPct, function: funcPct, rank: rankPct, industry: industryPct },
+                            productRelation: prod?.relation || 'unknown',
+                            functionRelation: func?.relation || 'unknown',
+                            productMissingMustHave: normalizeStringArray(prod?.missingMustHave),
+                            functionMissingMustHave: normalizeStringArray(func?.missingMustHave),
+                            productMismatchType: prod?.mismatchType || '',
+                            functionMismatchType: func?.mismatchType || ''
                         }
                     };
                     sendEvent('step', { step: 4, name: '最终评分计算', status: 'done', result: final });
@@ -2810,6 +4360,16 @@ const server = http.createServer((req, res) => {
                         finalScore: final.finalScore,
                         reasons: final.reasons,
                         overallRecommendation: final.overallRecommendation,
+                        structuredMatch: {
+                            productRelation: prod?.relation || 'unknown',
+                            functionRelation: func?.relation || 'unknown',
+                            productMismatchType: prod?.mismatchType || '',
+                            functionMismatchType: func?.mismatchType || '',
+                            productMissingMustHave: normalizeStringArray(prod?.missingMustHave),
+                            functionMissingMustHave: normalizeStringArray(func?.missingMustHave),
+                            productEvidence: prod?.evidence || '',
+                            functionEvidence: func?.evidence || ''
+                        },
                         feedbackRuleHits: feedbackRuleHits,
                         scoreCap: scoreCap,
                         scoreCapReason: scoreCapReason
@@ -2836,4 +4396,16 @@ server.listen(PORT, '0.0.0.0', () => {
     console.log(`Chat server running on http://0.0.0.0:${PORT}`);
     console.log(`vLLM backend: ${VLLM_BASE}`);
     console.log(`Model: ${MODEL}`);
+    console.log(`Direct vLLM max concurrency: ${DIRECT_VLLM_MAX_CONCURRENCY}`);
 });
+
+function shutdown() {
+    server.close(async function() {
+        await careerProfileGenerator.close().catch(function() {});
+        await closeScoringRequestLogger().catch(function() {});
+        process.exit(0);
+    });
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
