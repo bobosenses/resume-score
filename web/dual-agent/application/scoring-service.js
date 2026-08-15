@@ -10,7 +10,7 @@ const { buildKbContext, ids } = require('../infrastructure/kb-context');
 const { evaluateJobHop } = require('../domain/job-hop');
 
 const AGENT1_MAX_CONCURRENCY = Math.max(1, Number(process.env.DUAL_AGENT1_MAX_CONCURRENCY || 2));
-const AGENT1_PROFILE_KEY = process.env.DUAL_AGENT1_PROFILE_VERSION || 'career-profile-agent1-v4';
+const AGENT1_PROFILE_KEY = process.env.DUAL_AGENT1_PROFILE_VERSION || 'career-profile-agent1-v5';
 var agent1Active = 0;
 var agent1Queue = [];
 
@@ -61,7 +61,7 @@ function nodeIds(items) {
 function prepareExperiences(profile, acceptedProducts, acceptedFunctions) {
     return (profile.experiences || []).map(function(experience, index) {
         var products = (experience.products || []).map(function(item) {
-            return { node_id: item.node_id || item.nodeId, name: item.name || '' };
+            return { node_id: item.node_id || item.nodeId, name: item.name || '', evidence: item.evidence || [] };
         }).filter(function(item) { return item.node_id; });
         var productIds = new Set(products.map(function(item) { return String(item.node_id); }));
         (acceptedProducts || []).forEach(function(item) {
@@ -70,7 +70,7 @@ function prepareExperiences(profile, acceptedProducts, acceptedFunctions) {
         var description = text((experience.evidence || []).map(function(item) { return item.text || item; }).join('\n'), 4000);
         var searchable = text([experience.position, description].join('\n'), 5000).toLowerCase();
         var functions = (experience.functions || []).map(function(item) {
-            return { node_id: item.node_id || item.nodeId, name: item.name || '' };
+            return { node_id: item.node_id || item.nodeId, name: item.name || '', evidence: item.evidence || [] };
         }).filter(function(item) { return item.node_id; });
         var functionIds = new Set(functions.map(function(item) { return String(item.node_id); }));
         (acceptedFunctions || []).forEach(function(item) {
