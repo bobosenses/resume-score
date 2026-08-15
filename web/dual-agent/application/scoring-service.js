@@ -163,7 +163,9 @@ async function readProjectScoringConfig(pool, projectId) {
         return String(value).split(/[,，;；\s]+/).map(function(item) { return item.trim(); }).filter(Boolean);
     }
     var productIds = ids(row.product_ids);
-    var functionIds = [...new Set(ids(row.second_function_ids).concat(ids(row.function_label_ids)))];
+    var functionIds = [...new Set(ids(row.second_function_ids).concat(
+        ids(row.function_label_ids).filter(function(id) { return !id.includes('-'); }),
+    ))];
     var industryIds = ids(row.industry_ids);
     var mustValue = parseJson(row.must_have, []);
     var preferValue = parseJson(row.prefer, []);
