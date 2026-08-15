@@ -21,6 +21,12 @@ function cleanEvidence(values) {
     return Array.isArray(values) ? values.map(function(value) { return text(value, 30); }).filter(Boolean).slice(0, 2) : [];
 }
 
+function profileEvidence(item) {
+    return cleanEvidence((item && item.evidence || []).map(function(value) {
+        return value && typeof value === 'object' ? value.text : value;
+    }));
+}
+
 function normalizeMatches(values, validStatuses, allowedIds, expander) {
     return Array.isArray(values) ? values.map(function(item) {
         item = item && typeof item === 'object' ? item : {};
@@ -70,6 +76,22 @@ function normalizeProfile(value, experiences, kbContext) {
             (kbContext && kbContext.products || []).forEach(function(item) { productIds.add(String(item.id)); });
             (kbContext && kbContext.functions || []).forEach(function(item) { functionIds.add(String(item.id)); });
             var description = experience.description || '';
+            function groundedCandidates(items) {
+                return (items || []).filter(function(item) {
+                    return item && item.node_id && profileEvidence(item).length;
+                }).map(function(item) {
+                    return {
+                        node_id: item.node_id,
+                        status: 'exact_l2',
+                        evidence: profileEvidence(item),
+                        reason: '',
+                    };
+                });
+            }
+            var productMatches = Array.isArray(found.products) && found.products.length
+                ? found.products : groundedCandidates(parseJson(experience.candidate_products, []));
+            var functionMatches = Array.isArray(found.functions) && found.functions.length
+                ? found.functions : groundedCandidates(parseJson(experience.candidate_functions, []));
             function groundedStatus(candidate, allowed) {
                 var evidence = expandEvidence(candidate && candidate.evidence, description);
                 var status = allowed.includes(candidate && candidate.status) ? candidate.status : 'unknown';
@@ -80,9 +102,9 @@ function normalizeProfile(value, experiences, kbContext) {
                 experience_rank: experience.rank,
                 industry: groundedStatus(found.industry,
                     ['exact', 'allowed_adjacent', 'parent_only', 'mismatch', 'unknown']),
-                products: normalizeMatches(found.products, VALID_PRODUCT_STATUS, productIds,
+                products: normalizeMatches(productMatches, VALID_PRODUCT_STATUS, productIds,
                     function(anchors) { return expandEvidence(anchors, description); }),
-                functions: normalizeMatches(found.functions, VALID_FUNCTION_STATUS, functionIds,
+                functions: normalizeMatches(functionMatches, VALID_FUNCTION_STATUS, functionIds,
                     function(anchors) { return expandEvidence(anchors, description); }),
                 level: groundedStatus(found.level, ['exact', 'parent_only', 'mismatch', 'unknown']),
             };
