@@ -16,6 +16,10 @@ async function ensureProfiles(pool, config, snapshot, cases) {
             [resumeId, CAREER_PROFILE_VERSION],
         );
         if (profiles.length) continue;
+        if (!snapshot) {
+            failures.push({ resume_id: resumeId, error: '知识库快照不可用，无法生成Career Profile' });
+            continue;
+        }
         try {
             var result = await processResume(pool, config, resumeId, snapshot, true);
             var [after] = await pool.execute(
@@ -60,14 +64,20 @@ async function scoreOne(item) {
 async function main() {
     if (!PROJECT_IDS.length) throw new Error('用法：node run_dual_agent_project_regression.js <projectId>...');
     var pool = createPool();
-    var snapshot = await knowledgeSnapshot(pool, workerConfig());
+    var snapshot = null;
+    try {
+        snapshot = await knowledgeSnapshot(pool, Object.assign(workerConfig(), { allowKnowledgeCountMismatch: true }));
+    } catch (error) {
+        console.warn('知识库快照不可用，继续使用已有Career Profile回放: ' + error.message);
+    }
     var cases = [];
     for (var projectId of PROJECT_IDS) {
         var [rows] = await pool.execute(
-            `SELECT project_id,resume_id,match_score,status
-               FROM project_match_result FORCE INDEX (idx_project_match_score)
-              WHERE project_id=? AND match_score IS NOT NULL
-              ORDER BY match_score DESC,update_time DESC LIMIT ${SAMPLE_SIZE}`,
+            `SELECT m.project_id,m.resume_id,m.match_score,m.status
+               FROM project_match_result m FORCE INDEX (idx_project_match_score)
+               JOIN resume r ON r.id=m.resume_id AND r.merged_status=0
+              WHERE m.project_id=? AND m.match_score IS NOT NULL
+              ORDER BY m.match_score DESC,m.update_time DESC LIMIT ${SAMPLE_SIZE}`,
             [projectId],
         );
         var [projectRows] = await pool.execute('SELECT id FROM project WHERE id=? LIMIT 1', [projectId]);
