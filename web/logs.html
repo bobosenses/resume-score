@@ -175,6 +175,24 @@
     </div>
 
     <script>
+        // 管理接口令牌: 首次可用 ?admin_token=xxx 传入, 之后存 localStorage 自动附加请求头
+        (function () {
+            var fromQuery = new URLSearchParams(location.search).get('admin_token');
+            try {
+                if (fromQuery) localStorage.setItem('adminToken', fromQuery);
+                var token = localStorage.getItem('adminToken');
+                if (!token) return;
+                var originalFetch = window.fetch.bind(window);
+                window.fetch = function (input, init) {
+                    var options = init || {};
+                    var headers = new Headers(options.headers || (input instanceof Request ? input.headers : undefined));
+                    headers.set('X-Admin-Token', token);
+                    return originalFetch(input, Object.assign({}, options, { headers: headers }));
+                };
+            } catch (e) { /* localStorage 不可用时忽略 */ }
+        })();
+    </script>
+    <script>
         const API_BASE = '/api/logs';
         let currentPage = 1;
         let pageSize = 20;
@@ -224,6 +242,17 @@
             }
         }
 
+        // HTML 转义, 避免日志内容注入页面
+        function esc(value) {
+            if (value === null || value === undefined) return '';
+            return String(value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         // 渲染表格
         function renderTable(logs) {
             const tbody = document.getElementById('logsTableBody');
@@ -234,15 +263,15 @@
 
             tbody.innerHTML = logs.map(log => `
                 <tr>
-                    <td>${log.timestamp || '-'}</td>
-                    <td>${log.client_ip || '-'}</td>
-                    <td>${log.method || '-'}</td>
-                    <td>${log.path || '-'}</td>
-                    <td class="status-${String(log.status_code).charAt(0)}xx">${log.status_code || '-'}</td>
+                    <td>${esc(log.timestamp) || '-'}</td>
+                    <td>${esc(log.client_ip) || '-'}</td>
+                    <td>${esc(log.method) || '-'}</td>
+                    <td>${esc(log.path) || '-'}</td>
+                    <td class="status-${esc(String(log.status_code).charAt(0))}xx">${esc(log.status_code) || '-'}</td>
                     <td>${log.duration_ms ? Math.round(log.duration_ms) : '-'}</td>
                     <td class="${log.use_scoring_rules ? 'rules-yes' : 'rules-no'}">${log.use_scoring_rules ? '✓' : '✗'}</td>
-                    <td>${log.model || '-'}</td>
-                    <td><span class="clickable" onclick="showDetail(${log.id})">详情</span></td>
+                    <td>${esc(log.model) || '-'}</td>
+                    <td><span class="clickable" onclick="showDetail(${Number(log.id) || 0})">详情</span></td>
                 </tr>
             `).join('');
         }
@@ -276,16 +305,16 @@
 
                 document.getElementById('detailId').textContent = log.id;
                 document.getElementById('detailInfo').innerHTML = `
-                    <div class="detail-item"><span class="label">时间:</span><span class="value">${log.timestamp}</span></div>
-                    <div class="detail-item"><span class="label">IP:</span><span class="value">${log.client_ip}</span></div>
-                    <div class="detail-item"><span class="label">方法:</span><span class="value">${log.method}</span></div>
-                    <div class="detail-item"><span class="label">路径:</span><span class="value">${log.path}</span></div>
-                    <div class="detail-item"><span class="label">状态码:</span><span class="value">${log.status_code}</span></div>
-                    <div class="detail-item"><span class="label">耗时:</span><span class="value">${log.duration_ms}ms</span></div>
+                    <div class="detail-item"><span class="label">时间:</span><span class="value">${esc(log.timestamp)}</span></div>
+                    <div class="detail-item"><span class="label">IP:</span><span class="value">${esc(log.client_ip)}</span></div>
+                    <div class="detail-item"><span class="label">方法:</span><span class="value">${esc(log.method)}</span></div>
+                    <div class="detail-item"><span class="label">路径:</span><span class="value">${esc(log.path)}</span></div>
+                    <div class="detail-item"><span class="label">状态码:</span><span class="value">${esc(log.status_code)}</span></div>
+                    <div class="detail-item"><span class="label">耗时:</span><span class="value">${esc(log.duration_ms)}ms</span></div>
                     <div class="detail-item"><span class="label">打分规则:</span><span class="value">${log.use_scoring_rules ? '是' : '否'}</span></div>
-                    <div class="detail-item"><span class="label">模型:</span><span class="value">${log.model || '-'}</span></div>
-                    <div class="detail-item"><span class="label">输入Token:</span><span class="value">${log.prompt_tokens || '-'}</span></div>
-                    <div class="detail-item"><span class="label">输出Token:</span><span class="value">${log.completion_tokens || '-'}</span></div>
+                    <div class="detail-item"><span class="label">模型:</span><span class="value">${esc(log.model) || '-'}</span></div>
+                    <div class="detail-item"><span class="label">输入Token:</span><span class="value">${esc(log.prompt_tokens) || '-'}</span></div>
+                    <div class="detail-item"><span class="label">输出Token:</span><span class="value">${esc(log.completion_tokens) || '-'}</span></div>
                 `;
 
                 document.getElementById('detailRequest').textContent = formatJson(log.request_body);

@@ -20,17 +20,19 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
-from fastapi import FastAPI, Request, HTTPException, Query
+from fastapi import Depends, FastAPI, Request, HTTPException, Query
 from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
 # 导入日志数据库模块
 from log_db import insert_log, query_logs, get_log_detail, get_stats
+from security import allowed_origins, docs_url, require_admin
 
 # ========== 配置 ==========
 BASE_DIR = Path(__file__).parent
 VLLM_BASE = os.getenv("VLLM_BASE", "http://127.0.0.1:8003")
+PROXY_HOST = os.getenv("PROXY_HOST", "0.0.0.0")
 PROXY_PORT = int(os.getenv("PROXY_PORT", "8000"))
 RULES_FILE = os.getenv("RULES_FILE", str(BASE_DIR / "config" / "scoring_rules.json"))
 
@@ -61,13 +63,20 @@ async def lifespan(app: FastAPI):
         await app.state.http.aclose()
 
 
-app = FastAPI(title="Rules Injection Proxy", version="1.0.0", lifespan=lifespan)
+app = FastAPI(
+    title="Rules Injection Proxy",
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url=docs_url("/docs"),
+    redoc_url=docs_url("/redoc"),
+    openapi_url=docs_url("/openapi.json"),
+)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins(),
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Admin-Token"],
 )
 
 
@@ -130,7 +139,7 @@ def get_scoring_rules():
     return summary
 
 
-@app.put("/api/scoring-rules")
+@app.put("/api/scoring-rules", dependencies=[Depends(require_admin)])
 async def update_scoring_rules(request: Request):
     """更新打分规则"""
     try:
@@ -165,7 +174,7 @@ async def update_scoring_rules(request: Request):
     }
 
 
-@app.post("/api/scoring-rules/reload")
+@app.post("/api/scoring-rules/reload", dependencies=[Depends(require_admin)])
 def reload_scoring_rules():
     """手动触发重新加载（验证文件是否有效）"""
     rules = load_scoring_rules()
@@ -180,7 +189,7 @@ def reload_scoring_rules():
 
 
 # ========== 日志查询 API ==========
-@app.get("/api/logs")
+@app.get("/api/logs", dependencies=[Depends(require_admin)])
 def get_logs(
     start_time: Optional[str] = Query(None, description="开始时间 (YYYY-MM-DD HH:MM:SS)"),
     end_time: Optional[str] = Query(None, description="结束时间 (YYYY-MM-DD HH:MM:SS)"),
@@ -204,7 +213,7 @@ def get_logs(
     )
 
 
-@app.get("/api/logs/{log_id}")
+@app.get("/api/logs/{log_id}", dependencies=[Depends(require_admin)])
 def get_log_by_id(log_id: int):
     """获取单条日志详情"""
     log = get_log_detail(log_id)
@@ -213,7 +222,7 @@ def get_log_by_id(log_id: int):
     return log
 
 
-@app.get("/api/logs/stats/summary")
+@app.get("/api/logs/stats/summary", dependencies=[Depends(require_admin)])
 def get_log_stats(hours: int = Query(24, ge=1, le=168, description="统计时间范围（小时）")):
     """获取日志统计信息"""
     return get_stats(hours=hours)
@@ -776,4 +785,4 @@ if __name__ == "__main__":
     else:
         print(f"✅ Scoring rules loaded (v{rules.get('version', '?')}, {len(rules.get('rules', ''))} chars)")
 
-    uvicorn.run("rules_proxy:app", host="0.0.0.0", port=PROXY_PORT, log_level="info", workers=2)
+    uvicorn.run("rules_proxy:app", host=PROXY_HOST, port=PROXY_PORT, log_level="info", workers=2)

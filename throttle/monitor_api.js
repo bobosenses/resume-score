@@ -25,6 +25,7 @@ const WEB_BASE         = process.env.WEB_BASE_URL || 'http://127.0.0.1:3000';
 const STATS_PY         = path.join(__dirname, 'resume_stats.py');
 const MONITOR_HTML     = path.join(__dirname, '..', 'web', 'monitor.html');
 const SCORE_FEEDBACK_HTML = path.join(__dirname, '..', 'web', 'score_feedback.html');
+const ALLOWED_ORIGINS   = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
 const STATS_CACHE_TTL  = 4000;   // 4s 缓存 (sqlite 查询有成本)
 const STATS_TIMEOUT_MS = 8000;
 
@@ -505,8 +506,27 @@ async function getScoreFeedbackSummary(params) {
 }
 
 // ===== HTTP server =====
-function cors(res) {
-    res.setHeader('access-control-allow-origin',  '*');
+// CORS 白名单: ALLOWED_ORIGINS 环境变量(逗号分隔); 未配置时只允许与本服务同主机名的来源
+function originAllowed(origin, hostHeader) {
+    if (!origin) return false;
+    if (ALLOWED_ORIGINS.includes('*')) return true;
+    if (ALLOWED_ORIGINS.includes(origin)) return true;
+    if (ALLOWED_ORIGINS.length) return false;
+    try {
+        const hostname = new URL(origin).hostname;
+        const selfHost = String(hostHeader || '').split(':')[0];
+        return hostname === selfHost || hostname === 'localhost' || hostname === '127.0.0.1';
+    } catch (e) {
+        return false;
+    }
+}
+
+function cors(req, res) {
+    const origin = req.headers.origin;
+    if (originAllowed(origin, req.headers.host)) {
+        res.setHeader('access-control-allow-origin', origin);
+        res.setHeader('vary', 'Origin');
+    }
     res.setHeader('access-control-allow-methods', 'GET,OPTIONS');
     res.setHeader('access-control-allow-headers', 'content-type');
 }
@@ -526,7 +546,7 @@ function sendFeedbackError(res, e) {
 }
 
 const server = http.createServer(async (req, res) => {
-    cors(res);
+    cors(req, res);
     if (req.method === 'OPTIONS') {
         res.writeHead(204);
         return res.end();
@@ -643,7 +663,7 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({error: 'not found', tried: p}));
 });
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, process.env.MONITOR_BIND_HOST || '0.0.0.0', () => {
     console.log(`[${new Date().toISOString()}] monitor api listening on :${PORT}`);
     console.log(`  gateway: ${GATEWAY_BASE}`);
     console.log(`  vllm:    ${VLLM_BASE}`);

@@ -316,7 +316,7 @@ function gracefulShutdown(sig) {
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT',  () => gracefulShutdown('SIGINT'));
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, process.env.GATEWAY_BIND_HOST || '127.0.0.1', () => {
     console.log(`[${new Date().toISOString()}] throttle gateway listening on :${PORT}`);
     console.log(`  upstream: http://${UPSTREAM_HOST}:${UPSTREAM_PORT}`);
     console.log(`  vllm:     http://${VLLM_HOST}:${VLLM_PORT}`);

@@ -816,6 +816,24 @@
     </div>
 
     <script>
+        // 管理接口令牌: 首次可用 ?admin_token=xxx 传入, 之后存 localStorage 自动附加请求头
+        (function () {
+            var fromQuery = new URLSearchParams(location.search).get('admin_token');
+            try {
+                if (fromQuery) localStorage.setItem('adminToken', fromQuery);
+                var token = localStorage.getItem('adminToken');
+                if (!token) return;
+                var originalFetch = window.fetch.bind(window);
+                window.fetch = function (input, init) {
+                    var options = init || {};
+                    var headers = new Headers(options.headers || (input instanceof Request ? input.headers : undefined));
+                    headers.set('X-Admin-Token', token);
+                    return originalFetch(input, Object.assign({}, options, { headers: headers }));
+                };
+            } catch (e) { /* localStorage 不可用时忽略 */ }
+        })();
+    </script>
+    <script>
     // ========== Thinking Mode Helpers ==========
     var thinkingToggle = document.getElementById('thinkingToggle');
 

@@ -230,13 +230,15 @@ requests.post("http://localhost:8002/search", json={
 
 | 端口 | 服务 | 暴露 |
 |---|---|---|
-| 3000 | Web 前端 | 公网 |
-| 3100 | Throttle Gateway | 内网 |
-| 3101 | Monitor API | 内网 |
-| 8000 | Rules Proxy | 公网 |
-| 8001 | ChromaDB | 公网 |
-| 8002 | RAG API | 公网 |
-| 8003 | vLLM | 内网 |
+| 3000 | Web 前端 | 公网（`WEB_BIND_HOST`） |
+| 3100 | Throttle Gateway | 仅本机（`GATEWAY_BIND_HOST`） |
+| 3101 | Monitor API | 公网（`MONITOR_BIND_HOST`） |
+| 8000 | Rules Proxy | 公网（`PROXY_HOST`） |
+| 8001 | ChromaDB | 仅本机（`CHROMA_BIND_HOST`） |
+| 8002 | RAG API | 公网（`API_HOST`） |
+| 8003 | vLLM | 仅本机（`VLLM_BIND_HOST`） |
+
+监听地址均可用括号内的环境变量覆盖；ChromaDB、vLLM、Gateway 自身无鉴权，不要暴露到公网。
 
 ## 并发与容量（A10 23GB）
 
@@ -272,6 +274,9 @@ tail -f vllm.log throttle.log proxy.log web.log monitor_api.log
 ## 安全注意
 
 - 数据库密码、API Key、PII 数据 **绝不进 git**
+- `ADMIN_TOKEN`：规则写接口（`/api/prompt-rules`、`/api/hard-rules`、`/api/scoring-rules`、`/api/parse-rules`、`/api/main-pipeline-rules`、`/api/semantic-mappings`）与含简历数据的读接口（`/api/logs*`、`/api/db/*`）需要鉴权。请求可用 `Authorization: Bearer <token>`、`X-Admin-Token` 或 `?admin_token=`；未配置时这些接口仅允许内网/回环地址访问。前端页面首次带 `?admin_token=xxx` 打开即可保存到 localStorage，后续请求自动附加。
+- `ALLOWED_ORIGINS`：CORS 白名单（逗号分隔）。FastAPI 服务默认只放行本机来源；Monitor API 未配置时只放行与自身同主机名的来源。
+- `ENABLE_API_DOCS`：默认 false，Swagger/ReDoc/OpenAPI 文档仅在调试时开启。
 - 真实简历目录 `case/`、`结果集*.csv`、`*打分情况.csv` 已在 `.gitignore`
 - `.env.local` 权限设为 600（`chmod 600 .env.local`）
 - `docs/#开头.md` 的个人备忘也被 ignore
