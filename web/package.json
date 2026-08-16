@@ -1,5 +1,9 @@
 {
   "dependencies": {
     "mysql2": "^3.22.5"
+  },
+  "scripts": {
+    "test": "node --test",
+    "test:coverage": "node --test --experimental-test-coverage"
   }
 }
