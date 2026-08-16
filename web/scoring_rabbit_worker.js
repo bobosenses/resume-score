@@ -133,6 +133,7 @@ function parseScoringResponse(text) {
     var currentEvent = '';
     var done = null;
     var logicalError = '';
+    var droppedLines = 0;
     trimmed.split(/\r?\n/).forEach(function(line) {
         if (line.startsWith('event:')) {
             currentEvent = line.slice(6).trim();
@@ -141,12 +142,12 @@ function parseScoringResponse(text) {
         if (!line.startsWith('data:')) return;
         var payload;
         try { payload = JSON.parse(line.slice(5).trim()); }
-        catch (_error) { return; }
+        catch (_error) { droppedLines++; return; }
         if (currentEvent === 'done') done = payload;
         if (currentEvent === 'error') logicalError = String(payload.message || payload.error || '打分失败');
     });
     if (logicalError) throw new Error(logicalError);
-    if (!done) throw new Error('打分服务未返回done事件');
+    if (!done) throw new Error('打分服务未返回done事件' + (droppedLines ? ' (另有 ' + droppedLines + ' 行 SSE 数据无法解析)' : ''));
     return done.finalScore && typeof done.finalScore === 'object' ? done.finalScore : done;
 }
 
@@ -443,7 +444,9 @@ function createWorker(options) {
                 var deliveryChannel = channel;
                 var task = processMessage(message, deliveryChannel).catch(function(error) {
                     console.error('[scoring-worker] publish/processing failure: ' + error.message);
-                    try { deliveryChannel.nack(message, false, true); } catch (_error) {}
+                    try { deliveryChannel.nack(message, false, true); } catch (nackError) {
+                        console.error('[scoring-worker] requeue nack failed, message may be redelivered on reconnect: ' + nackError.message);
+                    }
                 }).finally(function() { active.delete(task); });
                 active.add(task);
             }, { noAck: false });
@@ -459,7 +462,9 @@ function createWorker(options) {
                     if (!message) return;
                     var task = processMessage(message, priorityChannel).catch(function(error) {
                         console.error('[scoring-worker] priority processing failure: ' + error.message);
-                        try { priorityChannel.nack(message, false, true); } catch (_error) {}
+                        try { priorityChannel.nack(message, false, true); } catch (nackError) {
+                            console.error('[scoring-worker] priority requeue nack failed, message may be redelivered on reconnect: ' + nackError.message);
+                        }
                     }).finally(function() { active.delete(task); });
                     active.add(task);
                 }, { noAck: false });

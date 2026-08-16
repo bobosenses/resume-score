@@ -23,8 +23,12 @@ client = chromadb.HttpClient(host=CHROMA_HOST, port=CHROMA_PORT)
 try:
     client.delete_collection(COLLECTION_NAME)
     print(f"🗑️  已删除旧集合 {COLLECTION_NAME}")
-except:
-    pass
+except Exception as exc:
+    # 集合不存在是正常情况; 其他失败(权限/连接)必须暴露, 否则下一步建集合会以更难懂的错误失败
+    if "does not exist" in str(exc).lower() or type(exc).__name__ in ("NotFoundError", "ValueError"):
+        print(f"ℹ️  旧集合 {COLLECTION_NAME} 不存在，跳过删除")
+    else:
+        raise
 
 collection = client.create_collection(name=COLLECTION_NAME)
 print(f"✅ 创建集合 {COLLECTION_NAME}")

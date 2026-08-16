@@ -48,7 +48,13 @@ const state = {
     maxQueueMs: 0,              // 累计历史最大
     recentQueues: [],           // A: 滑动窗口 [{t, ms}]
     history: [],                // [{t, from, to, reason, delta, kv}]
+    lastMetricsOkAt: 0,         // 最近一次成功拉到 vLLM metrics 的时间
+    lastMetricsError: null,     // 最近一次 metrics 拉取失败原因
+    metricsErrorStreak: 0,      // 连续失败次数
 };
+
+// metrics 连续失败时按指数退避打日志, 避免刷屏
+const METRICS_ERROR_LOG_EVERY = parseInt(process.env.METRICS_ERROR_LOG_EVERY || '12', 10);
 
 // ===== Semaphore =====
 class GatewayBusyError extends Error {
@@ -119,7 +125,12 @@ function fetchMetrics() {
         }, res => {
             let data = '';
             res.on('data', c => data += c);
+            res.on('error', reject);
             res.on('end', () => {
+                if (res.statusCode !== 200) {
+                    reject(new Error(`metrics http ${res.statusCode}`));
+                    return;
+                }
                 const g = (re) => { const m = data.match(re); return m ? parseFloat(m[1]) : 0; };
                 resolve({
                     preemptions: g(/vllm:num_preemptions_total\{[^}]*\}\s+([\d.e+]+)/),
@@ -138,8 +149,20 @@ function fetchMetrics() {
 // ===== 自适应容量调节 =====
 async function tick() {
     let m;
-    try { m = await fetchMetrics(); }
-    catch (e) { return; }   // 拿不到 metrics 不调
+    try {
+        m = await fetchMetrics();
+        state.lastMetricsOkAt = Date.now();
+        state.lastMetricsError = null;
+        state.metricsErrorStreak = 0;
+    } catch (e) {
+        // 拿不到 metrics 不调容量, 但必须让运维看到自适应已停摆
+        state.metricsErrorStreak++;
+        state.lastMetricsError = e.message;
+        if (state.metricsErrorStreak === 1 || state.metricsErrorStreak % METRICS_ERROR_LOG_EVERY === 0) {
+            console.error(`[metrics error] vllm metrics unavailable (streak=${state.metricsErrorStreak}, capacity frozen at ${state.capacity}): ${e.message}`);
+        }
+        return;
+    }
 
     const delta = m.preemptions - state.lastPreemptions;
     // 启动时 lastPreemptions=0, 第一次 delta 会是当前累计值, 跳过
@@ -180,7 +203,9 @@ async function tick() {
         }
     }
 }
-setInterval(tick, TICK_MS);
+setInterval(() => {
+    tick().catch(e => console.error(`[tick error] capacity adjust failed: ${e.stack || e.message}`));
+}, TICK_MS);
 
 // ===== 透传 =====
 function proxy(clientReq, clientRes, opts = {}) {
@@ -207,7 +232,9 @@ function proxy(clientReq, clientRes, opts = {}) {
                 clientRes.writeHead(502, {'content-type': 'application/json'});
                 clientRes.end(JSON.stringify({error: 'gateway upstream error', detail: e.message}));
             } else {
-                try { clientRes.end(); } catch (_) {}
+                try { clientRes.end(); } catch (endError) {
+                    console.error(`[proxy error] closing partial response failed: ${endError.message}`);
+                }
             }
             resolve();
         });
@@ -215,7 +242,13 @@ function proxy(clientReq, clientRes, opts = {}) {
             upstreamReq.destroy(new Error(`upstream timeout (${PROXY_TIMEOUT_MS}ms)`));
         });
         clientReq.pipe(upstreamReq);
-        clientReq.on('error', () => { try { upstreamReq.destroy(); } catch (_) {} resolve(); });
+        clientReq.on('error', (e) => {
+            console.error(`[proxy error] client aborted ${clientReq.method} ${clientReq.url}: ${e.message}`);
+            try { upstreamReq.destroy(); } catch (destroyError) {
+                console.error(`[proxy error] destroying upstream request failed: ${destroyError.message}`);
+            }
+            resolve();
+        });
     });
 }
 
@@ -249,6 +282,9 @@ const server = http.createServer(async (req, res) => {
             recentAvgQueueMs: recentAvgQueueMs(),
             recentQueueCount: state.recentQueues.length,
             queueWindowMs: QUEUE_WINDOW_MS,
+            metricsError: state.lastMetricsError,
+            metricsErrorStreak: state.metricsErrorStreak,
+            metricsAgeMs: state.lastMetricsOkAt ? Date.now() - state.lastMetricsOkAt : null,
             history: state.history.slice(-30),
         }, null, 2));
     }
@@ -294,7 +330,10 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.on('clientError', (err, socket) => {
-    try { socket.destroy(); } catch (_) {}
+    console.error(`[client error] ${err.message}`);
+    try { socket.destroy(); } catch (destroyError) {
+        console.error(`[client error] socket destroy failed: ${destroyError.message}`);
+    }
 });
 
 // ===== 优雅退出 =====

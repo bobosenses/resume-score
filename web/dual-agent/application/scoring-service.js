@@ -311,8 +311,12 @@ async function rerankCandidates(experiences) {
     if (!enabled) return experiences;
     try {
         var health = await fetch(RERANK_URL + '/health', { signal: AbortSignal.timeout(3000) });
-        if (!health.ok) return experiences;
+        if (!health.ok) {
+            console.warn('[rerank] 重排服务 ' + RERANK_URL + ' 健康检查返回 ' + health.status + ', 跳过候选重排');
+            return experiences;
+        }
     } catch (error) {
+        console.warn('[rerank] 重排服务 ' + RERANK_URL + ' 不可用, 跳过候选重排: ' + error.message);
         return experiences;
     }
     var reranked = await Promise.all(experiences.map(async function(exp) {
@@ -329,13 +333,17 @@ async function rerankCandidates(experiences) {
                     body: JSON.stringify({ query: query, candidates: products.map(function(item) { return item.name; }) }),
                     signal: AbortSignal.timeout(15000),
                 });
+                if (!r.ok) throw new Error('rerank http ' + r.status);
                 var payload = await r.json();
-                if (Array.isArray(payload.scores) && payload.scores.length === products.length) {
-                    var order = products.map(function(item, index) { return { item: item, score: payload.scores[index] }; })
-                        .sort(function(a, b) { return b.score - a.score; }).map(function(x) { return x.item; });
-                    result.candidate_products = JSON.stringify(order.slice(0, 3));
+                if (!Array.isArray(payload.scores) || payload.scores.length !== products.length) {
+                    throw new Error('rerank 返回 scores 与候选数不匹配: scores=' + (payload.scores || []).length + ' candidates=' + products.length);
                 }
-            } catch (error) {}
+                var order = products.map(function(item, index) { return { item: item, score: payload.scores[index] }; })
+                    .sort(function(a, b) { return b.score - a.score; }).map(function(x) { return x.item; });
+                result.candidate_products = JSON.stringify(order.slice(0, 3));
+            } catch (error) {
+                console.warn('[rerank] 产品候选重排失败, 保留原顺序 (position=' + (exp.position || '') + '): ' + error.message);
+            }
         }
         if (functions.length > 2) {
             try {
@@ -345,27 +353,31 @@ async function rerankCandidates(experiences) {
                     body: JSON.stringify({ query: query, candidates: functions.map(function(item) { return item.name; }) }),
                     signal: AbortSignal.timeout(15000),
                 });
+                if (!r2.ok) throw new Error('rerank http ' + r2.status);
                 var payload2 = await r2.json();
-                if (Array.isArray(payload2.scores) && payload2.scores.length === functions.length) {
-                    var keepIds = new Set(functions.filter(function(item) { return item.keep; })
-                        .map(function(item) { return String(item.node_id); }));
-                    var order2 = functions.map(function(item, index) { return { item: item, score: payload2.scores[index] }; })
-                        .sort(function(a, b) { return b.score - a.score; }).map(function(x) { return x.item; });
-                    var combined = [];
-                    order2.forEach(function(item) {
-                        if (keepIds.has(String(item.node_id)) && !combined.some(function(x) { return String(x.node_id) === String(item.node_id); })) {
-                            combined.push(item);
-                        }
-                    });
-                    order2.forEach(function(item) {
-                        if (!keepIds.has(String(item.node_id)) && combined.length < 3
-                            && !combined.some(function(x) { return String(x.node_id) === String(item.node_id); })) {
-                            combined.push(item);
-                        }
-                    });
-                    result.candidate_functions = JSON.stringify(combined.slice(0, 3));
+                if (!Array.isArray(payload2.scores) || payload2.scores.length !== functions.length) {
+                    throw new Error('rerank 返回 scores 与候选数不匹配: scores=' + (payload2.scores || []).length + ' candidates=' + functions.length);
                 }
-            } catch (error) {}
+                var keepIds = new Set(functions.filter(function(item) { return item.keep; })
+                    .map(function(item) { return String(item.node_id); }));
+                var order2 = functions.map(function(item, index) { return { item: item, score: payload2.scores[index] }; })
+                    .sort(function(a, b) { return b.score - a.score; }).map(function(x) { return x.item; });
+                var combined = [];
+                order2.forEach(function(item) {
+                    if (keepIds.has(String(item.node_id)) && !combined.some(function(x) { return String(x.node_id) === String(item.node_id); })) {
+                        combined.push(item);
+                    }
+                });
+                order2.forEach(function(item) {
+                    if (!keepIds.has(String(item.node_id)) && combined.length < 3
+                        && !combined.some(function(x) { return String(x.node_id) === String(item.node_id); })) {
+                        combined.push(item);
+                    }
+                });
+                result.candidate_functions = JSON.stringify(combined.slice(0, 3));
+            } catch (error) {
+                console.warn('[rerank] 职能候选重排失败, 保留原顺序 (position=' + (exp.position || '') + '): ' + error.message);
+            }
         }
         return Object.assign({}, exp, result);
     }));

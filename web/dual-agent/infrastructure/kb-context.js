@@ -3,11 +3,19 @@
 function ids(value) {
     if (Array.isArray(value)) return value.map(String).filter(Boolean);
     if (!value) return [];
-    try {
-        var parsed = JSON.parse(value);
-        if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
-    } catch (_) {}
-    return String(value).split(/[,，;；\s]+/).map(function(item) { return item.trim(); }).filter(Boolean);
+    var raw = String(value).trim();
+    // 只有看起来是 JSON 数组时才当 JSON 解析; 解析失败说明配置本身写坏了, 必须留下痕迹,
+    // 否则会被分隔符解析成一堆带方括号的假节点 id
+    if (raw.charAt(0) === '[') {
+        try {
+            var parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
+            console.warn('[kb-context] acceptedNodeIds 不是数组, 退回分隔符解析: ' + raw.slice(0, 120));
+        } catch (error) {
+            console.warn('[kb-context] acceptedNodeIds JSON 解析失败, 退回分隔符解析: ' + error.message + ' raw=' + raw.slice(0, 120));
+        }
+    }
+    return raw.split(/[,，;；\s]+/).map(function(item) { return item.trim(); }).filter(Boolean);
 }
 
 async function buildKbContext(pool, config, acceptedProducts, acceptedFunctions) {
