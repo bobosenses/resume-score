@@ -36,7 +36,6 @@ function evaluateDirection(directionMatch, required) {
     var productMismatch = requiredDimensions.includes('product') && directionMatch.product === 'mismatch';
     var industryMismatch = requiredDimensions.includes('industry') && directionMatch.industry === 'mismatch';
     var unknowns = statuses.filter(function(status) { return status === 'unknown'; }).length;
-    if (directionMatch && directionMatch.sameExperience === false) unknowns++;
     var fixedScore = null;
     if (functionMismatch) fixedScore = 25;
     else if (productMismatch && industryMismatch) fixedScore = 35;

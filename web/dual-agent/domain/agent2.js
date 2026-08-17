@@ -118,7 +118,6 @@ function directionFailureScore(matches, required) {
 function directionGate(matches, required) {
     var mismatch = required.some(function(dimension) { return matches[dimension].status === 'mismatch'; });
     var unknown = required.some(function(dimension) { return matches[dimension].status === 'unknown'; });
-    if (matches.sameExperience === false && !mismatch) unknown = true;
     return { status: mismatch ? 'fail' : (unknown ? 'unknown' : 'pass'), fixedScore: directionFailureScore(matches, required) };
 }
 
