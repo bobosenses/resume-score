@@ -171,9 +171,11 @@ async function readProjectScoringConfig(pool, projectId) {
         return String(value).split(/[,，;；\s]+/).map(function(item) { return item.trim(); }).filter(Boolean);
     }
     var productIds = ids(row.product_ids);
-    var functionIds = [...new Set(ids(row.second_function_ids).concat(
-        ids(row.function_label_ids).filter(function(id) { return !id.includes('-'); }),
-    ))];
+    var functionLabelIds = ids(row.function_label_ids).map(function(id) {
+        var path = id.split('-').filter(Boolean);
+        return path[path.length - 1];
+    }).filter(Boolean);
+    var functionIds = [...new Set(ids(row.second_function_ids).concat(functionLabelIds))];
     var industryIds = ids(row.industry_ids);
     var mustValue = parseJson(row.must_have, []);
     var preferValue = parseJson(row.prefer, []);
@@ -392,6 +394,26 @@ async function scoreCareerProfileRequest(pool, input) {
             [Array.from(acceptedFunctionIds)],
         );
         acceptedFunctions = functionRows;
+        var foundFunctionIds = new Set(functionRows.map(function(item) { return String(item.id); }));
+        var legacyFunctionIds = Array.from(acceptedFunctionIds).filter(function(id) {
+            return !foundFunctionIds.has(String(id));
+        });
+        if (legacyFunctionIds.length) {
+            var [legacyRows] = await pool.query(
+                'SELECT id,name,level,parent_id FROM function_info WHERE id IN (?)',
+                [legacyFunctionIds],
+            );
+            acceptedFunctions = acceptedFunctions.concat(legacyRows.map(function(item) {
+                return {
+                    id: item.id,
+                    name: item.name,
+                    function_level1: item.level === 1 ? item.name : null,
+                    function_level2: item.level === 2 ? item.name : null,
+                    function_level3: item.level === 3 ? item.name : null,
+                    parent_id: item.parent_id,
+                };
+            }));
+        }
     }
     var kbContext = await buildKbContext(pool, config, acceptedProducts, acceptedFunctions);
         var experiences = prepareExperiences(profile, acceptedProducts, acceptedFunctions);
