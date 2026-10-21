@@ -1,0 +1,9 @@
+[run]
+source = log_db,rules_proxy,resume_stats
+omit =
+    tests/*
+    */site-packages/*
+
+[report]
+show_missing = True
+skip_empty = True

@@ -261,6 +261,22 @@ python3 compare_scoring.py
 python3 concurrency_test.py
 ```
 
+### 单元测试（不需要 vLLM / MySQL）
+
+```bash
+# Python：规则注入代理、请求日志库、简历统计
+pip install -r requirements-dev.txt
+python3 -m pytest
+
+# 覆盖率（配置见 .coveragerc）
+python3 -m coverage run -m pytest && python3 -m coverage report
+
+# Node：dual-agent 打分域逻辑
+cd web
+npm test
+npm run test:coverage
+```
+
 ## 日志
 
 ```bash

@@ -1,0 +1,8 @@
+# 单元测试依赖（不含 vLLM / chromadb / sentence-transformers 等重量级运行时依赖）
+pytest>=8.0.0
+coverage>=7.0.0
+
+# rules_proxy.py 的接口测试需要
+fastapi>=0.100.0
+httpx>=0.24.0
+uvicorn>=0.20.0
