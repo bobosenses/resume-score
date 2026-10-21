@@ -1,6 +1,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { execSync } = require('child_process');
 const mysql = require('mysql2/promise');
 const { applyBroadSemiconductorCorrection, buildIndexedResumeText, createSemaphore, hydrateIndexedResumeInfo, industryMatchPct } = require('./scoring_helpers');
@@ -29,6 +30,17 @@ const MAIN_PIPELINE_RULES_PATH = path.join(__dirname, '..', 'config', 'main_scor
 const PROMPT_RULES_PATH = path.join(__dirname, '..', 'config', 'prompt_rules.json');
 const VLLM_LOG_PATH = process.env.VLLM_LOG_PATH || '/root/vLLM/logs/vllm-r1.log';
 const SEMANTIC_MAPPINGS_TABLE = 'semantic_mappings';
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+// 规则/映射写操作 + 含简历数据的读接口, 需要管理员身份
+const ADMIN_WRITE_PREFIXES = [
+    '/api/prompt-rules',
+    '/api/hard-rules',
+    '/api/scoring-rules',
+    '/api/parse-rules',
+    '/api/main-pipeline-rules',
+    '/api/semantic-mappings',
+];
+const ADMIN_ALWAYS_PREFIXES = ['/api/logs', '/api/db/'];
 const PROXY_BASE = process.env.PROXY_BASE || 'http://127.0.0.1:8000';
 const RAG_BASE = process.env.RAG_BASE || 'http://127.0.0.1:8002';
 const R1_CACHE_PROMPT_VERSION = process.env.R1_CACHE_PROMPT_VERSION || 'r1-v20260626-local-asc';
@@ -1363,8 +1375,67 @@ function chatWithVLLM(messages, options, res) {
     req.end();
 }
 
+// ===== 管理接口鉴权 =====
+// ADMIN_TOKEN 已配置 -> 必须带 Authorization: Bearer / X-Admin-Token / ?admin_token=
+// 未配置     -> 仅允许内网/回环地址访问
+function clientIp(req) {
+    return String((req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
+}
+
+function isPrivateIp(ip) {
+    if (!ip) return false;
+    if (ip === '::1' || ip === '127.0.0.1') return true;
+    if (/^127\./.test(ip)) return true;
+    if (/^10\./.test(ip)) return true;
+    if (/^192\.168\./.test(ip)) return true;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return true;
+    if (/^169\.254\./.test(ip)) return true;
+    if (/^f[cd][0-9a-f]{2}:/i.test(ip)) return true;
+    if (/^fe80:/i.test(ip)) return true;
+    return false;
+}
+
+function presentedAdminToken(req, pathWithQuery) {
+    const auth = req.headers['authorization'] || '';
+    if (/^bearer /i.test(auth)) return auth.slice(7).trim();
+    if (req.headers['x-admin-token']) return String(req.headers['x-admin-token']).trim();
+    const query = pathWithQuery.includes('?') ? pathWithQuery.split('?')[1] : '';
+    return new URLSearchParams(query).get('admin_token') || '';
+}
+
+function requiresAdmin(method, pathname) {
+    if (ADMIN_ALWAYS_PREFIXES.some(prefix => pathname.startsWith(prefix))) return true;
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false;
+    return ADMIN_WRITE_PREFIXES.some(prefix => pathname.startsWith(prefix));
+}
+
+function tokenMatches(presented, expected) {
+    const a = Buffer.from(String(presented));
+    const b = Buffer.from(expected);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function rejectUnauthorized(req, res) {
+    const pathWithQuery = req.url || '';
+    const pathname = pathWithQuery.split('?')[0];
+    if (!requiresAdmin(req.method, pathname)) return false;
+
+    if (ADMIN_TOKEN) {
+        if (tokenMatches(presentedAdminToken(req, pathWithQuery), ADMIN_TOKEN)) return false;
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '管理接口需要有效的 ADMIN_TOKEN' }));
+        return true;
+    }
+
+    if (isPrivateIp(clientIp(req))) return false;
+    res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: '未配置 ADMIN_TOKEN, 管理接口仅允许内网访问' }));
+    return true;
+}
+
 const server = http.createServer((req, res) => {
     instrumentScoringRequest(req, res);
+    if (rejectUnauthorized(req, res)) return;
     if (req.method === 'POST' && req.url.split('?')[0] === '/api/score-career-profile') {
         var dualBody = '';
         req.on('data', function(chunk) {
@@ -1531,12 +1602,12 @@ const server = http.createServer((req, res) => {
     // ========== 静态资源: style.css / fonts/* ==========
     if (req.method === 'GET' && (req.url === '/style.css' || req.url.startsWith('/fonts/'))) {
         try {
-            // 防穿越
-            var safe = req.url.replace(/\?.*$/, '');
-            if (safe.indexOf('..') !== -1) {
+            // 防穿越: 解码后归一化, 并确认最终路径仍在 web 目录内
+            var safe = decodeURIComponent(req.url.replace(/\?.*$/, ''));
+            var filePath = path.resolve(__dirname, '.' + safe);
+            if (filePath !== path.join(__dirname, 'style.css') && !filePath.startsWith(path.join(__dirname, 'fonts') + path.sep)) {
                 res.writeHead(400); return res.end('bad path');
             }
-            var filePath = path.join(__dirname, safe);
             var data = fs.readFileSync(filePath);
             var ext = path.extname(filePath).toLowerCase();
             var mime = ext === '.css' ? 'text/css; charset=utf-8'
@@ -4392,7 +4463,7 @@ const server = http.createServer((req, res) => {
     res.end('Not Found');
 });
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, process.env.WEB_BIND_HOST || '0.0.0.0', () => {
     console.log(`Chat server running on http://0.0.0.0:${PORT}`);
     console.log(`vLLM backend: ${VLLM_BASE}`);
     console.log(`Model: ${MODEL}`);

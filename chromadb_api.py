@@ -6,8 +6,9 @@ ChromaDB RAG HTTP API 服务
 
 import chromadb
 from sentence_transformers import SentenceTransformer, CrossEncoder
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from security import allowed_origins, docs_url, require_admin
 from pydantic import BaseModel
 from typing import List, Optional
 import uvicorn
@@ -18,6 +19,7 @@ import time
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CHROMA_HOST = os.getenv("CHROMA_HOST", "127.0.0.1")
 CHROMA_PORT = int(os.getenv("CHROMA_PORT", "8001"))
+API_HOST = os.getenv("API_HOST", "0.0.0.0")
 API_PORT = int(os.getenv("API_PORT", "8002"))
 EMBEDDING_MODEL_PATH = os.getenv("EMBEDDING_MODEL_PATH", os.path.join(BASE_DIR, "models", "bge-m3"))
 RERANKER_MODEL_PATH = os.getenv("RERANKER_MODEL_PATH", os.path.join(BASE_DIR, "models", "bge-reranker-v2-m3"))
@@ -35,13 +37,19 @@ chroma_client = chromadb.HttpClient(host=CHROMA_HOST, port=CHROMA_PORT)
 print("✅ 所有模型和服务已就绪！\n")
 
 # ========== FastAPI ==========
-app = FastAPI(title="ChromaDB RAG API", version="1.0.0")
+app = FastAPI(
+    title="ChromaDB RAG API",
+    version="1.0.0",
+    docs_url=docs_url("/docs"),
+    redoc_url=docs_url("/redoc"),
+    openapi_url=docs_url("/openapi.json"),
+)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins(),
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Admin-Token"],
 )
 
 
@@ -106,14 +114,14 @@ def list_collections():
     return {"collections": result}
 
 
-@app.post("/collections/{name}")
+@app.post("/collections/{name}", dependencies=[Depends(require_admin)])
 def create_collection(name: str):
     """创建集合"""
     collection = chroma_client.get_or_create_collection(name=name)
     return {"name": name, "count": collection.count()}
 
 
-@app.delete("/collections/{name}")
+@app.delete("/collections/{name}", dependencies=[Depends(require_admin)])
 def delete_collection(name: str):
     """删除集合"""
     try:
@@ -123,7 +131,7 @@ def delete_collection(name: str):
         raise HTTPException(status_code=404, detail=str(e))
 
 
-@app.post("/documents/add")
+@app.post("/documents/add", dependencies=[Depends(require_admin)])
 def add_documents(req: AddDocumentsRequest):
     """向集合添加文档"""
     collection = chroma_client.get_or_create_collection(name=req.collection)
@@ -202,7 +210,6 @@ def get_collection_count(name: str):
 
 # ========== 启动 ==========
 if __name__ == "__main__":
-    print(f"🚀 RAG API 服务启动在 http://0.0.0.0:{API_PORT}")
-    print(f"📖 API 文档: http://0.0.0.0:{API_PORT}/docs")
+    print(f"🚀 RAG API 服务启动在 http://{API_HOST}:{API_PORT}")
     print(f"🔗 ChromaDB: http://{CHROMA_HOST}:{CHROMA_PORT}")
-    uvicorn.run(app, host="0.0.0.0", port=API_PORT)
+    uvicorn.run(app, host=API_HOST, port=API_PORT)

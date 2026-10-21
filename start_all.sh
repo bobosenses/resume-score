@@ -36,7 +36,7 @@ if ss -tlnp | grep -q ":8003 "; then
 else
     echo -n "[启动] vLLM (端口 8003) ... "
     nohup vllm serve "$SCRIPT_DIR/models/Qwen3-8B-AWQ" \
-        --host 0.0.0.0 --port 8003 \
+        --host "${VLLM_BIND_HOST:-127.0.0.1}" --port 8003 \
         --max-model-len 12288 \
         --gpu-memory-utilization 0.95 \
 	        --trust-remote-code \
@@ -134,7 +134,7 @@ if ss -tlnp | grep -q ":8001 "; then
     echo -e "${YELLOW}[跳过]${NC} ChromaDB 已在运行 (端口 8001)"
 else
     echo -n "[启动] ChromaDB (端口 8001) ... "
-    nohup chroma run --host 0.0.0.0 --port 8001 --path "$SCRIPT_DIR/chromadb-data" > "$SCRIPT_DIR/chromadb.log" 2>&1 &
+    nohup chroma run --host "${CHROMA_BIND_HOST:-127.0.0.1}" --port 8001 --path "$SCRIPT_DIR/chromadb-data" > "$SCRIPT_DIR/chromadb.log" 2>&1 &
     CHROMA_PID=$!
     sleep 3
     if ss -tlnp | grep -q ":8001 "; then
