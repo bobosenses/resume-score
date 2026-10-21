@@ -1,7 +1,7 @@
-const fs = require('fs');
 const path = require('path');
 const amqp = require('amqplib');
 const mysql = require('mysql2/promise');
+const { loadEnvFile } = require('./env_file');
 
 const ROOT_DIR = path.join(__dirname, '..');
 const TOPOLOGY = {
@@ -14,19 +14,6 @@ const TOPOLOGY = {
     deadQueue: 'scoring.dlq',
     deadExchange: 'scoring.dlx',
 };
-
-function loadEnvFile(filePath) {
-    if (!fs.existsSync(filePath)) return;
-    fs.readFileSync(filePath, 'utf8').split(/\r?\n/).forEach(function(line) {
-        var match = line.match(/^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*)\s*$/);
-        if (!match || process.env[match[1]] !== undefined) return;
-        var value = match[2].trim();
-        if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-            value = value.slice(1, -1);
-        }
-        process.env[match[1]] = value;
-    });
-}
 
 loadEnvFile(path.join(ROOT_DIR, '.env.local'));
 loadEnvFile(path.join(ROOT_DIR, '.env.rabbitmq.company.local'));

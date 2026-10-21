@@ -5,6 +5,15 @@ const { execSync } = require('child_process');
 const mysql = require('mysql2/promise');
 const { applyBroadSemiconductorCorrection, buildIndexedResumeText, createSemaphore, hydrateIndexedResumeInfo, industryMatchPct } = require('./scoring_helpers');
 const { createScoringRequestLogger, closeScoringRequestLogger } = require('./scoring_request_logger');
+const {
+    COMBINED_MATCH_SYSTEM_BASE, FINAL_DIMENSION_SYSTEM, FUNCTION_MATCH_SYSTEM_BASE,
+    MULTI_ROUND_R1_SYSTEM, PRODUCT_MATCH_SYSTEM_BASE, withFunctionMapping, withProductMapping,
+} = require('./scoring_prompts');
+const {
+    SCORE_LAYERED_RANK_LEVELS, applyItemMetOverrides, buildFallbackDimensions, createRankLevelResolver,
+    createSseSender, evaluateAge, evaluateEducation, evaluateExperience, matchTargetCompany,
+    matchWorkLocation, parseJdRequirements, parseTargetCompanyList,
+} = require('./scoring_pipeline_utils');
 const { createGpuScheduler } = require('./gpu_scheduler');
 const { scoreCareerProfileRequest } = require('./dual-agent/application/scoring-service');
 const { createCareerProfileGenerator } = require('./dual-agent/application/generation-service');
@@ -379,7 +388,7 @@ function callModelNonStreamGlobal(sysPrompt, userPrompt, maxTok, options) {
             model: MODEL,
             messages: [{ role: 'system', content: sysPrompt }, { role: 'user', content: userPrompt }],
             stream: false,
-            max_tokens: roundCap,
+            max_tokens: Math.min(options.maxTokens || roundCap, roundCap),
             temperature: (typeof options.temperature === 'number') ? options.temperature : 0,
             frequency_penalty: 0.3,
             chat_template_kwargs: { enable_thinking: false },
@@ -414,6 +423,13 @@ function callModelNonStreamGlobal(sysPrompt, userPrompt, maxTok, options) {
         llmReq.write(payloadStr);
         llmReq.end();
     }));
+}
+
+// 打分接口按请求参数（temperature / max_tokens）绑定的单轮调用器
+function createRoundModelCaller(options) {
+    return function callModelNonStream(sysPrompt, userPrompt, maxTok) {
+        return callModelNonStreamGlobal(sysPrompt, userPrompt, maxTok, options || {});
+    };
 }
 
 function readJsonFileSafe(filePath) {
@@ -2576,125 +2592,9 @@ const server = http.createServer((req, res) => {
                     'Connection': 'keep-alive'
                 });
 
-                function sendEvent(event, data) {
-                    res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
-                }
-
-                function callModelNonStream(sysPrompt, userPrompt, maxTok) {
-                    return directVllmSemaphore.run(() => new Promise((resolve, reject) => {
-                        // maxTok 为该轮的精准上限（已含20%预留），用户传入的 max_tokens 优先
-                        const roundCap = maxTok || 2048;
-                        const payload = {
-                            model: MODEL,
-                            messages: [{ role: 'system', content: sysPrompt }, { role: 'user', content: userPrompt }],
-                            stream: false,
-                            max_tokens: Math.min(max_tokens || roundCap, roundCap),
-                            temperature: (typeof temperature === 'number') ? temperature : 0,
-                            frequency_penalty: 0.3,  // 防止重复循环（如 "车载娱乐系统" 重复几十次）
-                            chat_template_kwargs: { enable_thinking: false },
-                        };
-                        if (payload.temperature === 0) payload.seed = 42;
-                        const payloadStr = JSON.stringify(payload);
-                        const url = new URL(VLLM_BASE + '/v1/chat/completions');
-                        const llmReq = http.request({
-                            hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST',
-                            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payloadStr) }
-                        }, (llmRes) => {
-                            let d = '';
-                            llmRes.on('data', c => d += c);
-                            llmRes.on('end', () => {
-                                try {
-                                    const j = JSON.parse(d);
-                                    resolve((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '');
-                                } catch(e) { reject(new Error('Parse error')); }
-                            });
-                        });
-                        llmReq.on('error', reject);
-                        llmReq.write(payloadStr);
-                        llmReq.end();
-                    }));
-                }
-
-                function extractJSON(text) {
-                    // 去除思考标签
-                    var cleaned = text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
-                    // 尝试从```json```代码块中提取
-                    var codeBlock = cleaned.match(/```json\s*([\s\S]*?)```/);
-                    if (codeBlock) { try { return JSON.parse(codeBlock[1].trim()); } catch(e) {} }
-                    // 尝试匹配最后一个完整JSON对象
-                    var matches = cleaned.match(/\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/g);
-                    if (matches && matches.length) {
-                        for (var i = matches.length - 1; i >= 0; i--) {
-                            try { return JSON.parse(matches[i]); } catch(e) {}
-                        }
-                    }
-                    // 兜底：贪婪匹配
-                    var m = cleaned.match(/\{[\s\S]*\}/);
-                    if (m) try { return JSON.parse(m[0]); } catch(e) {}
-                    return null;
-                }
-
-                const SYS1 = '你是简历信息提取专家。输出紧凑JSON（无空格无换行），不要额外文字。\n\n提取要点：\n- 行业：从公司业务/产品领域推断（汽车/半导体/互联网/金融等）\n- mainProduct：最近工作的核心产品/系统名称（非公司名），20字内\n- mainProductDetail：1句话描述产品做什么+核心技术，50字内\n- mainFunction：核心职能方向（如"大模型开发""嵌入式开发"），非职位Title，15字内\n- mainFunctionDetail：职能工作内容+技术栈，50字内\n- otherProducts：历史其他产品线，最多5个，每个20字内，不重复\n- 无法确定填"未知"\n\nJSON格式：{"industry":"","mainProduct":"","mainProductDetail":"","otherProducts":[],"mainFunction":"","mainFunctionDetail":"","totalYears":0,"age":0,"latestCompany":"","latestPosition":"","education":"","school":"","jobCount":0,"avgTenure":0,"hasGap":false,"spcMention":false,"workLocation":"","willingToRelocate":false}';
-
-                const SYS2_BASE = '你是产品匹配判断专家。\n' +
-                    '【产品方向边界】\n' +
-                    '- 同一大方向（汽车域内）：三电/电驱/电控/电源/车载电子；机器人域：本体/控制器/伺服/减速器；半导体域：前道/后道/封测\n' +
-                    '- 不同方向（必判 Mismatch）：底盘≠三电、自动驾驶≠通用软件、汽车电子≠消费电子、工业电源≠车载电源\n' +
-                    '- 仅提及产品名而无对应工作内容 → 视为不匹配；候选人任职 JD 目标公司+职位完全对应时可适度放宽推理\n' +
-                    '- 禁止仅靠关键词判定匹配；可结合公司业务/客户/供应商合理推断，但不得超出合理范围\n' +
-                    '【主线规则】非主线经历（篇幅<50% 或非核心职责或近 3 年时长<60%）最高计 10 分；边缘经历（占比<20% 或辅助角色）计 0 分\n' +
-                    '【对照表使用】候选人产品名可能与 JD 不同（别名/同义词），参考下方对照表模糊匹配\n' +
-                    '\n评分：产品主线+有工作内容+行业匹配=20分；产品+工作内容+行业不匹配=10分；行业匹配+仅提及=5分；不匹配=0分\n' +
-                    '多产品扣分：1条不扣；2条-5分；≥3条-10分。连续性：近1年主线不扣；新切入-5分；跨域-10分\n' +
-                    '输出JSON（reasoning限20字）：{"productScore":分,"matchLevel":"Match/Partial/Mismatch","reasoning":"简短依据","multiProductDeduct":扣分,"continuityDeduct":扣分}';
-
-                const SYS3_BASE = '你是职能匹配判断专家。\n' +
-                    '【职能分类边界（跨大类必判 Mismatch）】\n' +
-                    '- 研发类：软件/硬件/系统/测试/仿真/算法/机械结构\n' +
-                    '- To C 营销类：区域销售/渠道管理/产品规划/产品营销/用户运营\n' +
-                    '- 职能类：HR/财务/行政（单独分类，不与研发、营销混淆）\n' +
-                    '- 研发内部细分错配（如硬件≠软件、测试≠算法）最高计 10 分（Partial）\n' +
-                    '【主线规则】满足任意 2 条即为主线：①篇幅占比≥50% ②岗位职责为核心主导（非辅助/配合）③持续时间占近 3 年≥60%\n' +
-                    '约束：非主线经历不得标 Match，最高 10 分；边缘经历（占比<20% 或辅助角色）计 0 分\n' +
-                    '【对照表使用】候选人职能可能与 JD 名称不同，参考下方对照表判断是否为相邻职能\n' +
-                    '\n评分：主线职能完全匹配=20分；相邻职能=10分；次要参与=5分；边缘/无关=0分\n' +
-                    '输出JSON（reasoning限20字）：{"functionScore":分,"matchLevel":"Match/Partial/Mismatch","reasoning":"简短依据"}';
-
-                const SYS23_BASE = '你同时负责产品匹配和职能匹配判断。必须分别独立判断两个维度，输出紧凑JSON，不要额外文字。\n\n' +
-                    '【产品方向边界】\n' +
-                    '- 同一大方向（汽车域内）：三电/电驱/电控/电源/车载电子；机器人域：本体/控制器/伺服/减速器；半导体域：前道/后道/封测\n' +
-                    '- 不同方向（必判 Mismatch）：底盘≠三电、自动驾驶≠通用软件、汽车电子≠消费电子、工业电源≠车载电源\n' +
-                    '- 半导体细分必须严格区分：光刻工艺≠PIE/良率整合/封装/键合/薄膜/刻蚀/泛制程；6/8寸光刻≠纯12寸经验\n' +
-                    '- 仅提及产品名而无对应工作内容 → 视为不匹配；目标公司+职位完全对应时可适度放宽推理\n' +
-                    '- 禁止仅靠关键词判定匹配；可结合公司业务/客户/供应商合理推断，但不得超出合理范围\n' +
-                    '产品关系 relation 只能是 exact/adjacent/broad_only/different/unknown；JD明确必须项缺少直接证据时写入 product.missingMustHave。\n' +
-                    '产品评分：产品主线+有工作内容+行业匹配=20；产品+工作内容+行业不匹配=10；行业匹配+仅提及=5；不匹配=0。多产品扣分：1条不扣；2条-5；≥3条-10。连续性：近1年主线不扣；新切入-5；跨域-10。\n\n' +
-                    '【职能分类边界（跨大类必判 Mismatch）】\n' +
-                    '- 研发类：软件/硬件/系统/测试/仿真/算法/机械结构\n' +
-                    '- To C 营销类：区域销售/渠道管理/产品规划/产品营销/用户运营\n' +
-                    '- 职能类：HR/财务/行政（单独分类，不与研发、营销混淆）\n' +
-                    '- 研发内部细分错配（如硬件≠软件、测试≠算法）最高计 10 分（Partial）\n' +
-                    '- 光刻岗位必须区分：光刻工艺开发/维护/Track/曝光/Overlay/CD 可匹配；PIE整合、良率、封装、键合、质量、泛设备维护不是光刻主责。\n' +
-                    '职能关系 relation 只能是 exact/adjacent/broad_only/different/unknown；JD明确必须项缺少直接证据时写入 function.missingMustHave。\n' +
-                    '职能评分：主线职能完全匹配=20；相邻职能=10；次要参与=5；边缘/无关=0。\n\n' +
-                    '【主线规则】非主线经历（篇幅<50% 或非核心职责或近 3 年时长<60%）最高计 10 分；边缘经历（占比<20% 或辅助角色）计 0 分。\n' +
-                    '输出格式：{"product":{"productScore":分,"matchLevel":"Match/Partial/Mismatch","relation":"exact/adjacent/broad_only/different/unknown","mismatchType":"none/product_boundary/missing_must_have/insufficient_evidence/non_mainline","missingMustHave":[],"evidence":"简短证据","reasoning":"20字内依据","multiProductDeduct":扣分,"continuityDeduct":扣分},"function":{"functionScore":分,"matchLevel":"Match/Partial/Mismatch","relation":"exact/adjacent/broad_only/different/unknown","mismatchType":"none/function_boundary/missing_must_have/insufficient_evidence/non_mainline","missingMustHave":[],"evidence":"简短证据","reasoning":"20字内依据"}}';
-
-                // Step 4: 逐项对比JD要求与候选人信息
-                const SYS4 = '你是简历评估助手。下面给你JD的每条硬性要求和候选人的对应信息，请逐条对比判断是否满足。\n\n' +
-                    '规则：\n' +
-                    '- 工作年限：看候选人实际工作年限是否在JD要求范围内\n' +
-                    '- 年龄：看候选人年龄是否在JD要求范围内\n' +
-                    '- 学历：本科<硕士<博士，高于要求算满足\n' +
-                    '- 跳槽频率：看候选人近5年工作段数是否超过JD上限\n' +
-                    '- 目标公司：看候选人当前公司是否在JD目标公司列表中（模糊匹配）\n' +
-                    '- 工作地点：只要候选人意向城市中包含JD要求的任一城市即算满足\n' +
-                    '- 产品/职能：参考已评估结果，Match即满足\n\n' +
-                    '输出严格JSON（每条item只需name+met，不要输出jd和candidate）：\n' +
-                    '{"items":[{"name":"项目名","met":true/false},...],' +
-                    '"continuityScore":10或5或0,"educationScore":10或5或0,' +
-                    '"preferMet":"all/partial/none",' +
-                    '"jobHoppingStability":"stable/normal/unstable"}';
+                const sendEvent = createSseSender(res);
+                const callModelNonStream = createRoundModelCaller({ temperature: temperature, maxTokens: max_tokens });
+                const extractJSON = extractJSONLoose;
 
                 (async () => {
                     // 预加载语义对照数据
@@ -2702,13 +2602,9 @@ const server = http.createServer((req, res) => {
                     var productMapping = semanticCache.product;
                     var funcMapping = semanticCache.function;
                     var levelMapping = semanticCache.level;
-                    var SYS2 = SYS2_BASE;
-                    if (semanticCache.product) SYS2 += '\n\n【产品名对照表（JD产品名 → 别名/同义词）】\n' + semanticCache.product;
-                    var SYS3 = SYS3_BASE;
-                    if (semanticCache.function) SYS3 += '\n\n【职能对照表（JD职能名 → 相邻职能）】\n' + semanticCache.function;
-                    var SYS23 = SYS23_BASE;
-                    if (semanticCache.product) SYS23 += '\n\n【产品名对照表（JD产品名 → 别名/同义词）】\n' + semanticCache.product;
-                    if (semanticCache.function) SYS23 += '\n\n【职能对照表（JD职能名 → 相邻职能）】\n' + semanticCache.function;
+                    var SYS2 = withProductMapping(PRODUCT_MATCH_SYSTEM_BASE, semanticCache.product);
+                    var SYS3 = withFunctionMapping(FUNCTION_MATCH_SYSTEM_BASE, semanticCache.function);
+                    var SYS23 = withFunctionMapping(withProductMapping(COMBINED_MATCH_SYSTEM_BASE, semanticCache.product), semanticCache.function);
                     sendEvent('step', { step: 0, name: '加载语义对照表', status: 'done' });
 
                     // Round 1
@@ -2730,7 +2626,7 @@ const server = http.createServer((req, res) => {
                         var r1Shared = await runR1Singleflight(resumeIdForCache, async function() {
                             var parsed = await readStructuredResumeR1(resumeIdForCache, resumeText);
                             if (!parsed) {
-                                parsed = finalizeIndexedR1(extractJSON(await callModelNonStream(indexedR1SystemPrompt(SYS1), indexedR1UserPrompt(resumeText), 600)) || {}, resumeText);
+                                parsed = finalizeIndexedR1(extractJSON(await callModelNonStream(indexedR1SystemPrompt(MULTI_ROUND_R1_SYSTEM), indexedR1UserPrompt(resumeText), 600)) || {}, resumeText);
                             }
                             if (!isUsableR1Info(parsed)) throw new Error('R1 输出缺少有效经历和核心字段');
                             if (resumeIdForCache && isUsableR1Info(parsed)) {
@@ -2761,18 +2657,12 @@ const server = http.createServer((req, res) => {
                     // Round 4 - 逐项对比JD要求与候选人信息
                     sendEvent('step', { step: 4, name: '最终评分计算', status: 'running' });
 
-                    // 从JD中提取各要求字段
-                    var jdIndustry = (jdText.match(/行业[：:]\s*(.+)/) || [])[1] || '';
-                    var jdProduct = (jdText.match(/产品[：:]\s*(.+)/) || [])[1] || '';
-                    var jdMinExp = (jdText.match(/最低工作年限[：:]\s*(\d+)/) || [])[1] || '';
-                    var jdMaxExp = (jdText.match(/最高工作年限[：:]\s*(\d+)/) || [])[1] || '';
-                    var jdMinAge = (jdText.match(/最小年龄[：:]\s*(\d+)/) || [])[1] || '';
-                    var jdMaxAge = (jdText.match(/最大年龄[：:]\s*(\d+)/) || [])[1] || '';
-                    var jdEdu = (jdText.match(/学历要求[：:]\s*(.+)/) || [])[1] || '';
-                    var jdHopping = (jdText.match(/跳槽频率[：:]\s*(.+)/) || [])[1] || '';
-                    var jdLocation = (jdText.match(/工作(?:城市|地点)[：:]\s*(.+)/) || [])[1] || '';
-                    var jdTitle = (jdText.match(/职位名称[：:]\s*(.+)/) || [])[1] || '';
-                    var jdRank = (jdText.match(/职级[：:]\s*(.+)/) || [])[1] || '';
+                    var jdReq = parseJdRequirements(jdText);
+                    var jdIndustry = jdReq.industry, jdProduct = jdReq.product;
+                    var jdMinExp = jdReq.minExp, jdMaxExp = jdReq.maxExp;
+                    var jdMinAge = jdReq.minAge, jdMaxAge = jdReq.maxAge;
+                    var jdEdu = jdReq.education, jdHopping = jdReq.hopping;
+                    var jdLocation = jdReq.location, jdTitle = jdReq.title, jdRank = jdReq.rank;
 
                     // 逐条列出对比
                     var r4Input = '请逐条对比以下JD要求与候选人信息，判断每条是否满足：\n\n';
@@ -2796,7 +2686,7 @@ const server = http.createServer((req, res) => {
 
                     r4Input += '\n请逐条判断每项是否满足(met=true/false)，输出JSON。';
 
-                    const r4 = await callModelNonStream(SYS4, r4Input, 720);
+                    const r4 = await callModelNonStream(FINAL_DIMENSION_SYSTEM, r4Input, 720);
                     const dim = extractJSON(r4);
                     console.log('[DEBUG SYS4 raw items]', JSON.stringify(dim?.items?.map(function(i){return i.name;})));
 
@@ -2810,105 +2700,29 @@ const server = http.createServer((req, res) => {
                     // 从items数组计算Must满足率，用代码覆盖关键项
                     var items = dim?.items || [];
 
-                    // 工作地点：候选人的意向地点包含JD城市即满足，或者愿意relocate也算
-                    var jdCities = jdLocation.split(/[\/、,，\s]+/).filter(Boolean);
-                    var candCities = (info?.workLocation || '').split(/[\/、,，\s]+/).filter(Boolean);
-                    var locationMet = jdCities.some(function(jc) {
-                        return candCities.some(function(cc) {
-                            return cc.indexOf(jc) >= 0 || jc.indexOf(cc) >= 0;
-                        });
-                    });
-                    if (!locationMet && (info?.willingToRelocate === true || info?.willingToRelocate === '是')) {
-                        locationMet = true;
-                    }
+                    var locationMet = matchWorkLocation(jdLocation, info);
 
-                    // 代码级目标公司匹配：模糊包含
-                    var targetList = (targetCompanies || '').replace(/^\[|\]$/g, '').trim().split(/[、,，\s]+/).filter(Boolean);
+                    var targetList = parseTargetCompanyList(targetCompanies);
                     var candCompany = info?.latestCompany || '';
-                    var targetMet = targetList.some(function(tc) {
-                        return candCompany.indexOf(tc) >= 0 || tc.indexOf(candCompany) >= 0;
-                    });
+                    var targetMet = matchTargetCompany(targetList, candCompany);
 
-                    // 代码级工作年限匹配
-                    var expYears = parseFloat(info?.totalYears) || 0;
-                    var minExp = parseFloat(jdMinExp) || 0;
-                    var maxExp = parseFloat(jdMaxExp) || 99;
-                    var expMet = expYears >= minExp && expYears <= maxExp;
-                    // 工作年限严重不达标：阶梯处罚
-                    var expGap = minExp - expYears;
-                    var expPenalty = 0;  // 额外扣分
-                    if (!expMet && expGap > 0) {
-                        if (expGap >= 3) {
-                            expPenalty = 20;  // 差距≥3年：严重不达标
-                        } else if (expGap >= 1) {
-                            expPenalty = 10;  // 差距1-3年：明显不足
-                        } else {
-                            expPenalty = 3;   // 差距<1年：轻微
-                        }
-                    }
+                    var expEval = evaluateExperience(info?.totalYears, jdMinExp, jdMaxExp);
+                    var expYears = expEval.expYears, minExp = expEval.minExp, maxExp = expEval.maxExp;
+                    var expMet = expEval.expMet, expGap = expEval.expGap, expPenalty = expEval.expPenalty;
 
-                    // 代码级年龄匹配
-                    var age = parseFloat(info?.age) || 0;
-                    var minAge = parseFloat(jdMinAge) || 0;
-                    var maxAge = parseFloat(jdMaxAge) || 99;
-                    var ageUnderMin = age > 0 && age < minAge;
-                    var ageOverMax = age > maxAge;
-                    var ageMet = !ageUnderMin;
+                    var ageEval = evaluateAge(info?.age, jdMinAge, jdMaxAge);
+                    var age = ageEval.age, minAge = ageEval.minAge, maxAge = ageEval.maxAge;
+                    var ageUnderMin = ageEval.ageUnderMin, ageOverMax = ageEval.ageOverMax, ageMet = ageEval.ageMet;
 
-                    // 代码级学历匹配
-                    var eduMap = {'高中':1,'中专':1,'大专':2,'专科':2,'本科':3,'硕士':4,'博士':5};
-                    var jdEduLevel = eduMap[jdEdu] || 3;
-                    var candEduLevel = 0;
-                    for (var ek in eduMap) {
-                        if ((info?.education || '').indexOf(ek) >= 0) candEduLevel = Math.max(candEduLevel, eduMap[ek]);
-                    }
-                    var eduMet = candEduLevel >= jdEduLevel;
+                    var eduEval = evaluateEducation(jdEdu, info?.education);
+                    var jdEduLevel = eduEval.jdEduLevel, candEduLevel = eduEval.candEduLevel, eduMet = eduEval.eduMet;
                     console.log('[DEBUG match] loc=' + locationMet + ' target=' + targetMet + ' exp=' + expMet + ' age=' + ageMet + ' edu=' + eduMet);
 
                     // 代码级职级匹配（语义对照表）
                     // 职级档次: 初级=1, 中级(工程师)=2, 高级=3, 专家/主管=4, 经理=5, 高级经理=6, 总监=7, 总经理/VP=8, 总裁=9
-                    var rankLevels = {
-                        '初级':1, '初级工程师':1, '助理工程师':1, 'Junior':1,
-                        '工程师':2, 'Engineer':2,
-                        '高级工程师':3, 'Senior Engineer':3, 'Sr Engineer':3,
-                        '资深工程师':4, 'Staff Engineer':4,
-                        '主管':4, 'Supervisor':4, 'Team Lead':4,
-                        '专家':5, 'Expert':5,
-                        '经理':5, 'Manager':5,
-                        '高级经理':6, 'Senior Manager':6,
-                        '副总监':6, 'Associate Director':6,
-                        '总监':7, 'Director':7,
-                        '高级总监':8, 'Senior Director':8,
-                        '总经理':8, 'GM':8, 'General Manager':8,
-                        '副总裁':9, 'VP':9, 'Vice President':9,
-                        '总裁':10, 'President':10
-                    };
-                    // 从语义对照表补充职级映射
-                    if (semanticCache.level) {
-                        var lvLines = semanticCache.level.split('\n');
-                        lvLines.forEach(function(line) {
-                            var parts = line.split(' → ');
-                            var key = parts[0];
-                            var vals = (parts[1] || '').split('、');
-                            // 确保 key_name 有档位
-                            if (!rankLevels[key]) rankLevels[key] = 3; // 默认高级
-                            vals.forEach(function(v) { if (v && !rankLevels[v]) rankLevels[v] = rankLevels[key]; });
-                        });
-                    }
-
-                    function getLevelRank(text) {
-                        if (!text) return 0;
-                        var best = 0;
-                        for (var lk in rankLevels) {
-                            if (text.indexOf(lk) >= 0 && rankLevels[lk] > best) {
-                                best = rankLevels[lk];
-                            }
-                        }
-                        return best;
-                    }
-
-                    var jdRankLevel = getLevelRank((jdRank || '') + (jdTitle || ''));
-                    var candRankLevel = getLevelRank((info?.latestPosition || '') + (info?.mainFunction || ''));
+                    var rankResolver = createRankLevelResolver(semanticCache.level);
+                    var jdRankLevel = rankResolver.getLevelRank((jdRank || '') + (jdTitle || ''));
+                    var candRankLevel = rankResolver.getLevelRank((info?.latestPosition || '') + (info?.mainFunction || ''));
                     // 职级匹配：候选人 ≥ JD要求，或双方都无要求
                     var rankMet = jdRankLevel === 0 || candRankLevel >= jdRankLevel;
                     console.log('[DEBUG rank] jdRankLevel=' + jdRankLevel + ' candRankLevel=' + candRankLevel + ' met=' + rankMet);
@@ -2926,25 +2740,17 @@ const server = http.createServer((req, res) => {
                         console.log('[DEBUG product override] target+func match → product=Match/20');
                     }
 
-                    // 职能Match时职位也按匹配算（语义等价，不扣字面Title）
-                    var positionMetViaFunc = func?.matchLevel === 'Match';
-
                     // 跳槽频率：JD没要求时不算缺失
                     var hasHoppingReq = jdHopping && jdHopping.trim();
 
                     // 覆盖items中的关键项
-                    items = items.map(function(it) {
-                        if (it.name === '行业') it.met = (prod?.matchLevel !== 'Mismatch');
-                        if (it.name === '产品') it.met = (prod?.matchLevel === 'Match');
-                        if (it.name === '工作地点') { it.met = locationMet; it.jd = jdLocation; it.candidate = info?.workLocation || ''; }
-                        if (it.name === '目标公司') { it.met = targetMet; it.jd = targetCompanies || '无要求'; it.candidate = candCompany; }
-                        if (it.name === '工作年限') { it.met = expMet; it.jd = jdMinExp + '-' + jdMaxExp + '年'; it.candidate = expYears + '年'; }
-                        if (it.name === '年龄') { it.met = ageMet; it.jd = jdMinAge + '-' + jdMaxAge + '岁'; it.candidate = age + '岁'; }
-                        if (it.name === '学历') { it.met = eduMet; it.jd = jdEdu; it.candidate = info?.education || ''; }
-                        if (it.name === '职位') { if (positionMetViaFunc) it.met = true; }
-                        if (it.name === '职级') { if (rankMet) it.met = true; }
-                        if (it.name === '跳槽频率') { if (!hasHoppingReq) it.met = true; }
-                        return it;
+                    items = applyItemMetOverrides(items, {
+                        prod: prod, func: func, info: info,
+                        locationMet: locationMet, jdLocation: jdLocation,
+                        targetMet: targetMet, targetCompanies: targetCompanies, candCompany: candCompany,
+                        expMet: expMet, jdMinExp: jdMinExp, jdMaxExp: jdMaxExp, expYears: expYears,
+                        ageMet: ageMet, jdMinAge: jdMinAge, jdMaxAge: jdMaxAge, age: age,
+                        eduMet: eduMet, jdEdu: jdEdu, rankMet: rankMet, hasHoppingReq: hasHoppingReq,
                     });
                     console.log('[DEBUG items after override]', JSON.stringify(items.map(function(i){return {n:i.name, m:i.met};})));
                     var metCount = items.filter(function(it) { return it.met === true; }).length;
@@ -3239,105 +3045,9 @@ const server = http.createServer((req, res) => {
                     'Connection': 'keep-alive'
                 });
 
-                function sendEvent(event, data) {
-                    res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
-                }
-
-                function callModelNonStream(sysPrompt, userPrompt, maxTok) {
-                    return directVllmSemaphore.run(() => new Promise((resolve, reject) => {
-                        // maxTok 为该轮的精准上限（已含20%预留），用户传入的 max_tokens 优先
-                        const roundCap = maxTok || 2048;
-                        const payload = {
-                            model: MODEL,
-                            messages: [{ role: 'system', content: sysPrompt }, { role: 'user', content: userPrompt }],
-                            stream: false,
-                            max_tokens: Math.min(max_tokens || roundCap, roundCap),
-                            temperature: (typeof temperature === 'number') ? temperature : 0,
-                            frequency_penalty: 0.3,  // 防止重复循环（如 "车载娱乐系统" 重复几十次）
-                            chat_template_kwargs: { enable_thinking: false },
-                        };
-                        if (payload.temperature === 0) payload.seed = 42;
-                        const payloadStr = JSON.stringify(payload);
-                        const url = new URL(VLLM_BASE + '/v1/chat/completions');
-                        const llmReq = http.request({
-                            hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST',
-                            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payloadStr) }
-                        }, (llmRes) => {
-                            let d = '';
-                            llmRes.on('data', c => d += c);
-                            llmRes.on('end', () => {
-                                try {
-                                    const j = JSON.parse(d);
-                                    resolve((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '');
-                                } catch(e) { reject(new Error('Parse error')); }
-                            });
-                        });
-                        llmReq.on('error', reject);
-                        llmReq.write(payloadStr);
-                        llmReq.end();
-                    }));
-                }
-
-                function extractJSON(text) {
-                    // 去除思考标签
-                    var cleaned = text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
-                    // 尝试从```json```代码块中提取
-                    var codeBlock = cleaned.match(/```json\s*([\s\S]*?)```/);
-                    if (codeBlock) { try { return JSON.parse(codeBlock[1].trim()); } catch(e) {} }
-                    // 尝试匹配最后一个完整JSON对象
-                    var matches = cleaned.match(/\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/g);
-                    if (matches && matches.length) {
-                        for (var i = matches.length - 1; i >= 0; i--) {
-                            try { return JSON.parse(matches[i]); } catch(e) {}
-                        }
-                    }
-                    // 兜底：贪婪匹配
-                    var m = cleaned.match(/\{[\s\S]*\}/);
-                    if (m) try { return JSON.parse(m[0]); } catch(e) {}
-                    return null;
-                }
-
-                const SYS1 = '你是简历信息提取专家。输出紧凑JSON（无空格无换行），不要额外文字。\n\n提取要点：\n- 行业：从公司业务/产品领域推断（汽车/半导体/互联网/金融等）\n- mainProduct：最近工作的核心产品/系统名称（非公司名），20字内\n- mainProductDetail：1句话描述产品做什么+核心技术，50字内\n- mainFunction：核心职能方向（如"大模型开发""嵌入式开发"），非职位Title，15字内\n- mainFunctionDetail：职能工作内容+技术栈，50字内\n- otherProducts：历史其他产品线，最多5个，每个20字内，不重复\n- 无法确定填"未知"\n\nJSON格式：{"industry":"","mainProduct":"","mainProductDetail":"","otherProducts":[],"mainFunction":"","mainFunctionDetail":"","totalYears":0,"age":0,"latestCompany":"","latestPosition":"","education":"","school":"","jobCount":0,"avgTenure":0,"hasGap":false,"spcMention":false,"workLocation":"","willingToRelocate":false}';
-
-                const SYS2_BASE = '你是产品匹配判断专家。\n' +
-                    '【产品方向边界】\n' +
-                    '- 同一大方向（汽车域内）：三电/电驱/电控/电源/车载电子；机器人域：本体/控制器/伺服/减速器；半导体域：前道/后道/封测\n' +
-                    '- 不同方向（必判 Mismatch）：底盘≠三电、自动驾驶≠通用软件、汽车电子≠消费电子、工业电源≠车载电源\n' +
-                    '- 仅提及产品名而无对应工作内容 → 视为不匹配；候选人任职 JD 目标公司+职位完全对应时可适度放宽推理\n' +
-                    '- 禁止仅靠关键词判定匹配；可结合公司业务/客户/供应商合理推断，但不得超出合理范围\n' +
-                    '【主线规则】非主线经历（篇幅<50% 或非核心职责或近 3 年时长<60%）最高计 10 分；边缘经历（占比<20% 或辅助角色）计 0 分\n' +
-                    '【对照表使用】候选人产品名可能与 JD 不同（别名/同义词），参考下方对照表模糊匹配\n' +
-                    '\n评分：产品主线+有工作内容+行业匹配=20分；产品+工作内容+行业不匹配=10分；行业匹配+仅提及=5分；不匹配=0分\n' +
-                    '多产品扣分：1条不扣；2条-5分；≥3条-10分。连续性：近1年主线不扣；新切入-5分；跨域-10分\n' +
-                    '输出JSON（reasoning限20字）：{"productScore":分,"matchLevel":"Match/Partial/Mismatch","reasoning":"简短依据","multiProductDeduct":扣分,"continuityDeduct":扣分}';
-
-                const SYS3_BASE = '你是职能匹配判断专家。\n' +
-                    '【职能分类边界（跨大类必判 Mismatch）】\n' +
-                    '- 研发类：软件/硬件/系统/测试/仿真/算法/机械结构\n' +
-                    '- To C 营销类：区域销售/渠道管理/产品规划/产品营销/用户运营\n' +
-                    '- 职能类：HR/财务/行政（单独分类，不与研发、营销混淆）\n' +
-                    '- 研发内部细分错配（如硬件≠软件、测试≠算法）最高计 10 分（Partial）\n' +
-                    '【主线规则】满足任意 2 条即为主线：①篇幅占比≥50% ②岗位职责为核心主导（非辅助/配合）③持续时间占近 3 年≥60%\n' +
-                    '约束：非主线经历不得标 Match，最高 10 分；边缘经历（占比<20% 或辅助角色）计 0 分\n' +
-                    '【对照表使用】候选人职能可能与 JD 名称不同，参考下方对照表判断是否为相邻职能\n' +
-                    '\n评分：主线职能完全匹配=20分；相邻职能=10分；次要参与=5分；边缘/无关=0分\n' +
-                    '输出JSON（reasoning限20字）：{"functionScore":分,"matchLevel":"Match/Partial/Mismatch","reasoning":"简短依据"}';
-
-                // Step 4: 逐项对比JD要求与候选人信息
-                const SYS4 = '你是简历评估助手。下面给你JD的每条硬性要求和候选人的对应信息，请逐条对比判断是否满足。\n\n' +
-                    '规则：\n' +
-                    '- 工作年限：看候选人实际工作年限是否在JD要求范围内\n' +
-                    '- 年龄：看候选人年龄是否在JD要求范围内\n' +
-                    '- 学历：本科<硕士<博士，高于要求算满足\n' +
-                    '- 跳槽频率：看候选人近5年工作段数是否超过JD上限\n' +
-                    '- 目标公司：看候选人当前公司是否在JD目标公司列表中（模糊匹配）\n' +
-                    '- 工作地点：只要候选人意向城市中包含JD要求的任一城市即算满足\n' +
-                    '- 产品/职能：参考已评估结果，Match即满足\n\n' +
-                    '输出严格JSON（每条item只需name+met，不要输出jd和candidate）：\n' +
-                    '{"items":[{"name":"项目名","met":true/false},...],' +
-                    '"continuityScore":10或5或0,"educationScore":10或5或0,' +
-                    '"preferMet":"all/partial/none",' +
-                    '"jobHoppingStability":"stable/normal/unstable"}';
+                const sendEvent = createSseSender(res);
+                const callModelNonStream = createRoundModelCaller({ temperature: temperature, maxTokens: max_tokens });
+                const extractJSON = extractJSONLoose;
 
                 (async () => {
                     // 预加载语义对照数据
@@ -3345,10 +3055,8 @@ const server = http.createServer((req, res) => {
                     var productMapping = semanticCache.product;
                     var funcMapping = semanticCache.function;
                     var levelMapping = semanticCache.level;
-                    var SYS2 = SYS2_BASE;
-                    if (semanticCache.product) SYS2 += '\n\n【产品名对照表（JD产品名 → 别名/同义词）】\n' + semanticCache.product;
-                    var SYS3 = SYS3_BASE;
-                    if (semanticCache.function) SYS3 += '\n\n【职能对照表（JD职能名 → 相邻职能）】\n' + semanticCache.function;
+                    var SYS2 = withProductMapping(PRODUCT_MATCH_SYSTEM_BASE, semanticCache.product);
+                    var SYS3 = withFunctionMapping(FUNCTION_MATCH_SYSTEM_BASE, semanticCache.function);
                     sendEvent('step', { step: 0, name: '加载语义对照表', status: 'done' });
 
                     // Round 1
@@ -3359,7 +3067,7 @@ const server = http.createServer((req, res) => {
                     if (structuredR1) {
                         info = normalizeResumeInfo(structuredR1);
                     } else {
-                        const r1 = await callModelNonStream(indexedR1SystemPrompt(SYS1), indexedR1UserPrompt(resumeText), 600);
+                        const r1 = await callModelNonStream(indexedR1SystemPrompt(MULTI_ROUND_R1_SYSTEM), indexedR1UserPrompt(resumeText), 600);
                         info = normalizeResumeInfo(finalizeIndexedR1(extractJSON(r1), resumeText));
                     }
                     sendEvent('step', { step: 1, name: '简历信息提取', status: 'done', result: info });
@@ -3384,54 +3092,16 @@ const server = http.createServer((req, res) => {
                     // === [3轮版] R4 砍除: 4 个 meta 字段用代码兜底 ===
                     sendEvent('step', { step: 4, name: '最终评分计算', status: 'running' });
 
-                    // 从JD中提取各要求字段 (R4 后续代码仍依赖)
-                    var jdIndustry = (jdText.match(/行业[：:]\s*(.+)/) || [])[1] || '';
-                    var jdProduct = (jdText.match(/产品[：:]\s*(.+)/) || [])[1] || '';
-                    var jdMinExp = (jdText.match(/最低工作年限[：:]\s*(\d+)/) || [])[1] || '';
-                    var jdMaxExp = (jdText.match(/最高工作年限[：:]\s*(\d+)/) || [])[1] || '';
-                    var jdMinAge = (jdText.match(/最小年龄[：:]\s*(\d+)/) || [])[1] || '';
-                    var jdMaxAge = (jdText.match(/最大年龄[：:]\s*(\d+)/) || [])[1] || '';
-                    var jdEdu = (jdText.match(/学历要求[：:]\s*(.+)/) || [])[1] || '';
-                    var jdHopping = (jdText.match(/跳槽频率[：:]\s*(.+)/) || [])[1] || '';
-                    var jdLocation = (jdText.match(/工作(?:城市|地点)[：:]\s*(.+)/) || [])[1] || '';
-                    var jdTitle = (jdText.match(/职位名称[：:]\s*(.+)/) || [])[1] || '';
-                    var jdRank = (jdText.match(/职级[：:]\s*(.+)/) || [])[1] || '';
+                    var jdReq = parseJdRequirements(jdText);
+                    var jdIndustry = jdReq.industry, jdProduct = jdReq.product;
+                    var jdMinExp = jdReq.minExp, jdMaxExp = jdReq.maxExp;
+                    var jdMinAge = jdReq.minAge, jdMaxAge = jdReq.maxAge;
+                    var jdEdu = jdReq.education, jdHopping = jdReq.hopping;
+                    var jdLocation = jdReq.location, jdTitle = jdReq.title, jdRank = jdReq.rank;
 
                     // 代码兜底生成 dim 对象 (R4 砍除, 不调 LLM)
-                    var _eduStr = info?.education || '';
-                    var _py_education = (_eduStr.indexOf('博') >= 0 || _eduStr.indexOf('硕') >= 0 || _eduStr.indexOf('本科') >= 0) ? 10
-                                      : (_eduStr.indexOf('大专') >= 0 || _eduStr.indexOf('专科') >= 0) ? 5 : 0;
-                    var _jc = parseInt(info?.jobCount) || 0;
-                    var _py_continuity = (_jc === 0) ? 5 : (_jc <= 3 ? 10 : (_jc <= 5 ? 5 : 0));
-                    var _at = parseFloat(info?.avgTenure) || 0;
-                    var _py_stability = _at >= 2.5 ? 'stable' : (_at >= 1.5 ? 'normal' : 'unstable');
-                    // preferMet: 回放分析显示 LLM 91% 都拍 partial, 保持 partial 默认值
-                    var _py_prefer = 'partial';
-
-                    // items 数组: 11 条全初始化 false, 后续 override 逻辑会按代码规则覆盖
-                    const dim = {
-                        items: [
-                            { name: '行业',     met: false },
-                            { name: '产品',     met: false },
-                            { name: '工作年限', met: false },
-                            { name: '年龄',     met: false },
-                            { name: '学历',     met: false },
-                            { name: '职级',     met: false },
-                            { name: '职位',     met: false },
-                            { name: '跳槽频率', met: false },
-                            { name: '工作地点', met: false },
-                            { name: '目标公司', met: false },
-                            { name: 'SPC技能',  met: false }
-                        ],
-                        continuityScore: _py_continuity,
-                        educationScore: _py_education,
-                        preferMet: _py_prefer,
-                        jobHoppingStability: _py_stability
-                    };
-                    console.log('[DEBUG 3round dim]', JSON.stringify({c:_py_continuity, e:_py_education, s:_py_stability, p:_py_prefer}));
-
-                    // SPC 技能: 后续 override 没覆盖, 这里直接按 info 设
-                    dim.items[10].met = !!info?.spcMention;
+                    const dim = buildFallbackDimensions(info);
+                    console.log('[DEBUG 3round dim]', JSON.stringify({c:dim.continuityScore, e:dim.educationScore, s:dim.jobHoppingStability, p:dim.preferMet}));
 
                     // === 代码计算最终总分 ===
                     var productScore = prod?.productScore || 0;
@@ -3443,105 +3113,29 @@ const server = http.createServer((req, res) => {
                     // 从items数组计算Must满足率，用代码覆盖关键项
                     var items = dim?.items || [];
 
-                    // 工作地点：候选人的意向地点包含JD城市即满足，或者愿意relocate也算
-                    var jdCities = jdLocation.split(/[\/、,，\s]+/).filter(Boolean);
-                    var candCities = (info?.workLocation || '').split(/[\/、,，\s]+/).filter(Boolean);
-                    var locationMet = jdCities.some(function(jc) {
-                        return candCities.some(function(cc) {
-                            return cc.indexOf(jc) >= 0 || jc.indexOf(cc) >= 0;
-                        });
-                    });
-                    if (!locationMet && (info?.willingToRelocate === true || info?.willingToRelocate === '是')) {
-                        locationMet = true;
-                    }
+                    var locationMet = matchWorkLocation(jdLocation, info);
 
-                    // 代码级目标公司匹配：模糊包含
-                    var targetList = (targetCompanies || '').replace(/^\[|\]$/g, '').trim().split(/[、,，\s]+/).filter(Boolean);
+                    var targetList = parseTargetCompanyList(targetCompanies);
                     var candCompany = info?.latestCompany || '';
-                    var targetMet = targetList.some(function(tc) {
-                        return candCompany.indexOf(tc) >= 0 || tc.indexOf(candCompany) >= 0;
-                    });
+                    var targetMet = matchTargetCompany(targetList, candCompany);
 
-                    // 代码级工作年限匹配
-                    var expYears = parseFloat(info?.totalYears) || 0;
-                    var minExp = parseFloat(jdMinExp) || 0;
-                    var maxExp = parseFloat(jdMaxExp) || 99;
-                    var expMet = expYears >= minExp && expYears <= maxExp;
-                    // 工作年限严重不达标：阶梯处罚
-                    var expGap = minExp - expYears;
-                    var expPenalty = 0;  // 额外扣分
-                    if (!expMet && expGap > 0) {
-                        if (expGap >= 3) {
-                            expPenalty = 20;  // 差距≥3年：严重不达标
-                        } else if (expGap >= 1) {
-                            expPenalty = 10;  // 差距1-3年：明显不足
-                        } else {
-                            expPenalty = 3;   // 差距<1年：轻微
-                        }
-                    }
+                    var expEval = evaluateExperience(info?.totalYears, jdMinExp, jdMaxExp);
+                    var expYears = expEval.expYears, minExp = expEval.minExp, maxExp = expEval.maxExp;
+                    var expMet = expEval.expMet, expGap = expEval.expGap, expPenalty = expEval.expPenalty;
 
-                    // 代码级年龄匹配
-                    var age = parseFloat(info?.age) || 0;
-                    var minAge = parseFloat(jdMinAge) || 0;
-                    var maxAge = parseFloat(jdMaxAge) || 99;
-                    var ageUnderMin = age > 0 && age < minAge;
-                    var ageOverMax = age > maxAge;
-                    var ageMet = !ageUnderMin;
+                    var ageEval = evaluateAge(info?.age, jdMinAge, jdMaxAge);
+                    var age = ageEval.age, minAge = ageEval.minAge, maxAge = ageEval.maxAge;
+                    var ageUnderMin = ageEval.ageUnderMin, ageOverMax = ageEval.ageOverMax, ageMet = ageEval.ageMet;
 
-                    // 代码级学历匹配
-                    var eduMap = {'高中':1,'中专':1,'大专':2,'专科':2,'本科':3,'硕士':4,'博士':5};
-                    var jdEduLevel = eduMap[jdEdu] || 3;
-                    var candEduLevel = 0;
-                    for (var ek in eduMap) {
-                        if ((info?.education || '').indexOf(ek) >= 0) candEduLevel = Math.max(candEduLevel, eduMap[ek]);
-                    }
-                    var eduMet = candEduLevel >= jdEduLevel;
+                    var eduEval = evaluateEducation(jdEdu, info?.education);
+                    var jdEduLevel = eduEval.jdEduLevel, candEduLevel = eduEval.candEduLevel, eduMet = eduEval.eduMet;
                     console.log('[DEBUG match] loc=' + locationMet + ' target=' + targetMet + ' exp=' + expMet + ' age=' + ageMet + ' edu=' + eduMet);
 
                     // 代码级职级匹配（语义对照表）
                     // 职级档次: 初级=1, 中级(工程师)=2, 高级=3, 专家/主管=4, 经理=5, 高级经理=6, 总监=7, 总经理/VP=8, 总裁=9
-                    var rankLevels = {
-                        '初级':1, '初级工程师':1, '助理工程师':1, 'Junior':1,
-                        '工程师':2, 'Engineer':2,
-                        '高级工程师':3, 'Senior Engineer':3, 'Sr Engineer':3,
-                        '资深工程师':4, 'Staff Engineer':4,
-                        '主管':4, 'Supervisor':4, 'Team Lead':4,
-                        '专家':5, 'Expert':5,
-                        '经理':5, 'Manager':5,
-                        '高级经理':6, 'Senior Manager':6,
-                        '副总监':6, 'Associate Director':6,
-                        '总监':7, 'Director':7,
-                        '高级总监':8, 'Senior Director':8,
-                        '总经理':8, 'GM':8, 'General Manager':8,
-                        '副总裁':9, 'VP':9, 'Vice President':9,
-                        '总裁':10, 'President':10
-                    };
-                    // 从语义对照表补充职级映射
-                    if (semanticCache.level) {
-                        var lvLines = semanticCache.level.split('\n');
-                        lvLines.forEach(function(line) {
-                            var parts = line.split(' → ');
-                            var key = parts[0];
-                            var vals = (parts[1] || '').split('、');
-                            // 确保 key_name 有档位
-                            if (!rankLevels[key]) rankLevels[key] = 3; // 默认高级
-                            vals.forEach(function(v) { if (v && !rankLevels[v]) rankLevels[v] = rankLevels[key]; });
-                        });
-                    }
-
-                    function getLevelRank(text) {
-                        if (!text) return 0;
-                        var best = 0;
-                        for (var lk in rankLevels) {
-                            if (text.indexOf(lk) >= 0 && rankLevels[lk] > best) {
-                                best = rankLevels[lk];
-                            }
-                        }
-                        return best;
-                    }
-
-                    var jdRankLevel = getLevelRank((jdRank || '') + (jdTitle || ''));
-                    var candRankLevel = getLevelRank((info?.latestPosition || '') + (info?.mainFunction || ''));
+                    var rankResolver = createRankLevelResolver(semanticCache.level);
+                    var jdRankLevel = rankResolver.getLevelRank((jdRank || '') + (jdTitle || ''));
+                    var candRankLevel = rankResolver.getLevelRank((info?.latestPosition || '') + (info?.mainFunction || ''));
                     // 职级匹配：候选人 ≥ JD要求，或双方都无要求
                     var rankMet = jdRankLevel === 0 || candRankLevel >= jdRankLevel;
                     console.log('[DEBUG rank] jdRankLevel=' + jdRankLevel + ' candRankLevel=' + candRankLevel + ' met=' + rankMet);
@@ -3558,25 +3152,17 @@ const server = http.createServer((req, res) => {
                         console.log('[DEBUG product override] target+func match → product=Match/20');
                     }
 
-                    // 职能Match时职位也按匹配算（语义等价，不扣字面Title）
-                    var positionMetViaFunc = func?.matchLevel === 'Match';
-
                     // 跳槽频率：JD没要求时不算缺失
                     var hasHoppingReq = jdHopping && jdHopping.trim();
 
                     // 覆盖items中的关键项
-                    items = items.map(function(it) {
-                        if (it.name === '行业') it.met = (prod?.matchLevel !== 'Mismatch');
-                        if (it.name === '产品') it.met = (prod?.matchLevel === 'Match');
-                        if (it.name === '工作地点') { it.met = locationMet; it.jd = jdLocation; it.candidate = info?.workLocation || ''; }
-                        if (it.name === '目标公司') { it.met = targetMet; it.jd = targetCompanies || '无要求'; it.candidate = candCompany; }
-                        if (it.name === '工作年限') { it.met = expMet; it.jd = jdMinExp + '-' + jdMaxExp + '年'; it.candidate = expYears + '年'; }
-                        if (it.name === '年龄') { it.met = ageMet; it.jd = jdMinAge + '-' + jdMaxAge + '岁'; it.candidate = age + '岁'; }
-                        if (it.name === '学历') { it.met = eduMet; it.jd = jdEdu; it.candidate = info?.education || ''; }
-                        if (it.name === '职位') { if (positionMetViaFunc) it.met = true; }
-                        if (it.name === '职级') { if (rankMet) it.met = true; }
-                        if (it.name === '跳槽频率') { if (!hasHoppingReq) it.met = true; }
-                        return it;
+                    items = applyItemMetOverrides(items, {
+                        prod: prod, func: func, info: info,
+                        locationMet: locationMet, jdLocation: jdLocation,
+                        targetMet: targetMet, targetCompanies: targetCompanies, candCompany: candCompany,
+                        expMet: expMet, jdMinExp: jdMinExp, jdMaxExp: jdMaxExp, expYears: expYears,
+                        ageMet: ageMet, jdMinAge: jdMinAge, jdMaxAge: jdMaxAge, age: age,
+                        eduMet: eduMet, jdEdu: jdEdu, rankMet: rankMet, hasHoppingReq: hasHoppingReq,
                     });
                     console.log('[DEBUG items after override]', JSON.stringify(items.map(function(i){return {n:i.name, m:i.met};})));
                     var metCount = items.filter(function(it) { return it.met === true; }).length;
@@ -3815,52 +3401,9 @@ const server = http.createServer((req, res) => {
                     'Connection': 'keep-alive'
                 });
 
-                function sendEvent(event, data) {
-                    res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
-                }
-
-                function callModelNonStream(sysPrompt, userPrompt, maxTok) {
-                    return directVllmSemaphore.run(() => new Promise((resolve, reject) => {
-                        const roundCap = maxTok || 2048;
-                        const payload = {
-                            model: MODEL,
-                            messages: [{ role: 'system', content: sysPrompt }, { role: 'user', content: userPrompt }],
-                            stream: false,
-                            max_tokens: Math.min(max_tokens || roundCap, roundCap),
-                            temperature: (typeof temperature === 'number') ? temperature : 0,
-                            frequency_penalty: 0.3,
-                            chat_template_kwargs: { enable_thinking: false },
-                        };
-                        if (payload.temperature === 0) payload.seed = 42;
-                        const payloadStr = JSON.stringify(payload);
-                        const url = new URL(VLLM_BASE + '/v1/chat/completions');
-                        const llmReq = http.request({
-                            hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST',
-                            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payloadStr) }
-                        }, (llmRes) => {
-                            let d = '';
-                            llmRes.on('data', c => d += c);
-                            llmRes.on('end', () => {
-                                try {
-                                    const j = JSON.parse(d);
-                                    resolve((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '');
-                                } catch(e) { reject(new Error('Parse error')); }
-                            });
-                        });
-                        llmReq.on('error', reject);
-                        llmReq.write(payloadStr);
-                        llmReq.end();
-                    }));
-                }
-
-                function extractJSON(text) {
-                    var cleaned = text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
-                    var codeBlock = cleaned.match(/```json\s*([\s\S]*?)```/);
-                    if (codeBlock) { try { return JSON.parse(codeBlock[1].trim()); } catch(e) {} }
-                    var matches = cleaned.match(/\{[\s\S]*\}/);
-                    if (matches) { try { return JSON.parse(matches[0]); } catch(e) {} }
-                    return null;
-                }
+                const sendEvent = createSseSender(res);
+                const callModelNonStream = createRoundModelCaller({ temperature: temperature, maxTokens: max_tokens });
+                const extractJSON = extractJSONLoose;
 
                 // ====== 月份差 ======
                 function monthDiff(s, e) {
@@ -3924,10 +3467,8 @@ const server = http.createServer((req, res) => {
                 (async () => {
                     // 预加载语义对照
                     sendEvent('step', { step: 0, name: '加载语义对照表', status: 'running' });
-                    var SYS2 = SYS2_BASE;
-                    if (semanticCache.product) SYS2 += '\n\n【产品名对照表】\n' + semanticCache.product;
-                    var SYS3 = SYS3_BASE;
-                    if (semanticCache.function) SYS3 += '\n\n【职能对照表】\n' + semanticCache.function;
+                    var SYS2 = withProductMapping(SYS2_BASE, semanticCache.product, '【产品名对照表】');
+                    var SYS3 = withFunctionMapping(SYS3_BASE, semanticCache.function, '【职能对照表】');
                     sendEvent('step', { step: 0, name: '加载语义对照表', status: 'done' });
 
                     // === R1: 简历抽取（带 experiences）===
@@ -4021,52 +3562,21 @@ const server = http.createServer((req, res) => {
                     sendEvent('step', { step: 4, name: '最终评分计算', status: 'running' });
                     var mainRules = loadMainPipelineRules();
 
-                    var jdIndustry = (jdText.match(/行业[：:]\s*(.+)/) || [])[1] || '';
-                    var jdProduct = (jdText.match(/产品[：:]\s*(.+)/) || [])[1] || '';
-                    var jdMinExp = (jdText.match(/最低工作年限[：:]\s*(\d+)/) || [])[1] || '';
-                    var jdMaxExp = (jdText.match(/最高工作年限[：:]\s*(\d+)/) || [])[1] || '';
-                    var jdMinAge = (jdText.match(/最小年龄[：:]\s*(\d+)/) || [])[1] || '';
-                    var jdMaxAge = (jdText.match(/最大年龄[：:]\s*(\d+)/) || [])[1] || '';
-                    var jdEdu = (jdText.match(/学历要求[：:]\s*(.+)/) || [])[1] || '';
-                    var jdHopping = (jdText.match(/跳槽频率[：:]\s*(.+)/) || [])[1] || '';
-                    var jdLocation = (jdText.match(/工作(?:城市|地点)[：:]\s*(.+)/) || [])[1] || '';
-                    var jdTitle = (jdText.match(/职位名称[：:]\s*(.+)/) || [])[1] || '';
-                    var jdRank = (jdText.match(/职级[：:]\s*(.+)/) || [])[1] || '';
+                    var jdReq = parseJdRequirements(jdText);
+                    var jdIndustry = jdReq.industry, jdProduct = jdReq.product;
+                    var jdMinExp = jdReq.minExp, jdMaxExp = jdReq.maxExp;
+                    var jdMinAge = jdReq.minAge, jdMaxAge = jdReq.maxAge;
+                    var jdEdu = jdReq.education, jdHopping = jdReq.hopping;
+                    var jdLocation = jdReq.location, jdTitle = jdReq.title, jdRank = jdReq.rank;
 
-                    var _eduStr = info?.education || '';
-                    var _py_education = (_eduStr.indexOf('博') >= 0 || _eduStr.indexOf('硕') >= 0 || _eduStr.indexOf('本科') >= 0) ? 10
-                                      : (_eduStr.indexOf('大专') >= 0 || _eduStr.indexOf('专科') >= 0) ? 5 : 0;
-                    var _jc = parseInt(info?.jobCount) || 0;
-                    var _py_continuity = (_jc === 0) ? 5 : (_jc <= 3 ? 10 : (_jc <= 5 ? 5 : 0));
-                    var _at = parseFloat(info?.avgTenure) || 0;
-                    var _py_stability = _at >= 2.5 ? 'stable' : (_at >= 1.5 ? 'normal' : 'unstable');
-                    var _py_prefer = 'partial';
-
-                    const dim = {
-                        items: [
-                            { name: '行业', met: false }, { name: '产品', met: false },
-                            { name: '工作年限', met: false }, { name: '年龄', met: false },
-                            { name: '学历', met: false }, { name: '职级', met: false },
-                            { name: '职位', met: false }, { name: '跳槽频率', met: false },
-                            { name: '工作地点', met: false }, { name: '目标公司', met: false },
-                            { name: 'SPC技能', met: false }
-                        ],
-                        continuityScore: _py_continuity,
-                        educationScore: _py_education,
-                        preferMet: _py_prefer,
-                        jobHoppingStability: _py_stability
-                    };
-                    dim.items[10].met = !!info?.spcMention;
+                    const dim = buildFallbackDimensions(info);
 
                     // === 代码兜底各项 met ===
-                    var jdCities = jdLocation.split(/[\/、,，\s]+/).filter(Boolean);
-                    var candCities = (info?.workLocation || '').split(/[\/、,，\s]+/).filter(Boolean);
-                    var locationMet = jdCities.some(function(jc) { return candCities.some(function(cc) { return cc.indexOf(jc) >= 0 || jc.indexOf(cc) >= 0; }); });
-                    if (!locationMet && (info?.willingToRelocate === true || info?.willingToRelocate === '是')) locationMet = true;
+                    var locationMet = matchWorkLocation(jdLocation, info);
 
-                    var targetList = (targetCompanies || '').replace(/^\[|\]$/g, '').trim().split(/[、,，\s]+/).filter(Boolean);
+                    var targetList = parseTargetCompanyList(targetCompanies);
                     var candCompany = info?.latestCompany || '';
-                    var targetMet = targetList.some(function(tc) { return candCompany.indexOf(tc) >= 0 || tc.indexOf(candCompany) >= 0; });
+                    var targetMet = matchTargetCompany(targetList, candCompany);
 
                     var expYears = parseFloat(info?.totalYears) || 0;
                     var minExp = parseFloat(jdMinExp) || 0;
@@ -4086,51 +3596,16 @@ const server = http.createServer((req, res) => {
                         expPenalty = mainRules.experience.overMaxEnabled ? mainRules.experience.overMaxPenalty : 0;
                     }
 
-                    var age = parseFloat(info?.age) || 0;
-                    var minAge = parseFloat(jdMinAge) || 0;
-                    var maxAge = parseFloat(jdMaxAge) || 99;
-                    var ageUnderMin = age > 0 && age < minAge;
-                    var ageOverMax = age > maxAge;
-                    var ageMet = !ageUnderMin;
+                    var ageEval = evaluateAge(info?.age, jdMinAge, jdMaxAge);
+                    var age = ageEval.age, minAge = ageEval.minAge, maxAge = ageEval.maxAge;
+                    var ageUnderMin = ageEval.ageUnderMin, ageOverMax = ageEval.ageOverMax, ageMet = ageEval.ageMet;
 
-                    var eduMap = {'高中':1,'中专':1,'大专':2,'专科':2,'本科':3,'硕士':4,'博士':5};
-                    var jdEduLevel = eduMap[jdEdu] || 3;
-                    var candEduLevel = 0;
-                    for (var ek in eduMap) {
-                        if ((info?.education || '').indexOf(ek) >= 0) candEduLevel = Math.max(candEduLevel, eduMap[ek]);
-                    }
-                    var eduMet = candEduLevel >= jdEduLevel;
+                    var eduEval = evaluateEducation(jdEdu, info?.education);
+                    var jdEduLevel = eduEval.jdEduLevel, candEduLevel = eduEval.candEduLevel, eduMet = eduEval.eduMet;
 
-                    var rankLevels = {
-                        '初级':1,'初级工程师':1,'助理工程师':1,'Junior':1,
-                        '工程师':2,'Engineer':2,
-                        '高级工程师':3,'Senior Engineer':3,
-                        '资深工程师':4,'Staff Engineer':4,'主管':4,'Team Lead':4,
-                        '专家':5,'经理':5,'Manager':5,
-                        '高级经理':6,'Senior Manager':6,'副总监':6,
-                        '总监':7,'Director':7,
-                        '高级总监':8,'总经理':8,'GM':8,
-                        '副总裁':9,'VP':9,'总裁':10
-                    };
-                    if (semanticCache.level) {
-                        semanticCache.level.split('\n').forEach(function(line) {
-                            var parts = line.split(' → ');
-                            var key = parts[0];
-                            var vals = (parts[1] || '').split('、');
-                            if (!rankLevels[key]) rankLevels[key] = 3;
-                            vals.forEach(function(v) { if (v && !rankLevels[v]) rankLevels[v] = rankLevels[key]; });
-                        });
-                    }
-                    function getLevelRank(text) {
-                        if (!text) return 0;
-                        var best = 0;
-                        for (var lk in rankLevels) {
-                            if (text.indexOf(lk) >= 0 && rankLevels[lk] > best) best = rankLevels[lk];
-                        }
-                        return best;
-                    }
-                    var jdRankLevel = getLevelRank((jdRank || '') + (jdTitle || ''));
-                    var candRankLevel = getLevelRank((info?.latestPosition || '') + (info?.mainFunction || ''));
+                    var rankResolver = createRankLevelResolver(semanticCache.level, SCORE_LAYERED_RANK_LEVELS);
+                    var jdRankLevel = rankResolver.getLevelRank((jdRank || '') + (jdTitle || ''));
+                    var candRankLevel = rankResolver.getLevelRank((info?.latestPosition || '') + (info?.mainFunction || ''));
                     var rankMet = jdRankLevel === 0 || candRankLevel >= jdRankLevel;
 
                     var hasTargetList = targetList.length > 0;
@@ -4142,21 +3617,15 @@ const server = http.createServer((req, res) => {
                         prod.relation = prod.relation === 'unknown' ? 'exact' : prod.relation;
                         prod.productScore = Math.max(prod?.productScore || 0, 20);
                     }
-                    var positionMetViaFunc = func?.matchLevel === 'Match';
                     var hasHoppingReq = jdHopping && jdHopping.trim();
 
-                    var items = dim.items.map(function(it) {
-                        if (it.name === '行业') it.met = (prod?.matchLevel !== 'Mismatch');
-                        if (it.name === '产品') it.met = (prod?.matchLevel === 'Match');
-                        if (it.name === '工作地点') { it.met = locationMet; it.jd = jdLocation; it.candidate = info?.workLocation || ''; }
-                        if (it.name === '目标公司') { it.met = targetMet; it.jd = targetCompanies || '无要求'; it.candidate = candCompany; }
-                        if (it.name === '工作年限') { it.met = expMet; it.jd = jdMinExp + '-' + jdMaxExp + '年'; it.candidate = expYears + '年'; }
-                        if (it.name === '年龄') { it.met = ageMet; it.jd = jdMinAge + '-' + jdMaxAge + '岁'; it.candidate = age + '岁'; }
-                        if (it.name === '学历') { it.met = eduMet; it.jd = jdEdu; it.candidate = info?.education || ''; }
-                        if (it.name === '职位') { if (positionMetViaFunc) it.met = true; }
-                        if (it.name === '职级') { if (rankMet) it.met = true; }
-                        if (it.name === '跳槽频率') { if (!hasHoppingReq) it.met = true; }
-                        return it;
+                    var items = applyItemMetOverrides(dim.items, {
+                        prod: prod, func: func, info: info,
+                        locationMet: locationMet, jdLocation: jdLocation,
+                        targetMet: targetMet, targetCompanies: targetCompanies, candCompany: candCompany,
+                        expMet: expMet, jdMinExp: jdMinExp, jdMaxExp: jdMaxExp, expYears: expYears,
+                        ageMet: ageMet, jdMinAge: jdMinAge, jdMaxAge: jdMaxAge, age: age,
+                        eduMet: eduMet, jdEdu: jdEdu, rankMet: rankMet, hasHoppingReq: hasHoppingReq,
                     });
                     var metCount = items.filter(function(it) { return it.met === true; }).length;
                     var totalCount = items.length || 1;

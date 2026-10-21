@@ -157,34 +157,6 @@ function statusLabel(status) {
     }[status] || '待核实';
 }
 
-function buildReasons(output) {
-    var reasons = [
-        '硬性条件：' + statusLabel(output.gate.hardGate),
-        '方向匹配：产品' + statusLabel(output.directionMatch.product)
-            + '，职能' + statusLabel(output.directionMatch.function)
-            + '，职级' + statusLabel(output.directionMatch.rank),
-    ];
-    if (output.directionYears.targetYears > 0) {
-        reasons.push('相关方向经验：已核验' + output.directionYears.verifiedMonths
-            + '个月，要求' + output.directionYears.targetYears + '年');
-    }
-    var parts = Object.entries(output.scoreBreakdown).filter(function(entry) {
-        return Number(entry[1] || 0) !== 0;
-    }).map(function(entry) {
-        var labels = {
-            baseScore: '基础分', directionYearsBonus: '经验', mustBonus: '必选项',
-            rankAdjustment: '职级', targetCompanyBonus: '目标公司', preferBonus: '加分项',
-            jobHopAdjustment: '跳槽频率',
-        };
-        var value = Number(entry[1]);
-        return (labels[entry[0]] || entry[0]) + (entry[0] === 'baseScore' ? value : (value > 0 ? '+' + value : value));
-    });
-    if (parts.length) reasons.push('评分构成：' + parts.join('，'));
-    if (output.evidence.length) reasons.push('主要依据：' + output.evidence.slice(0, 2).join('；'));
-    if (output.unknowns.length) reasons.push('待核实：' + output.unknowns.slice(0, 2).join('；'));
-    return reasons.slice(0, 5);
-}
-
 function tierForStatus(status, dimension, required, config) {
     if (!required) return 2;
     return dimensionTier(status, true, config);
