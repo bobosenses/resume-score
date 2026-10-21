@@ -7,13 +7,19 @@
 
 import sqlite3
 import json
+import logging
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
+logger = logging.getLogger("log_db")
+
 # 数据库文件路径
 DB_PATH = os.getenv("LOG_DB_PATH", str(Path(__file__).parent / "logs" / "request_logs.db"))
+
+# 初始化失败原因: 建表失败时后续每次写入都会失败, 日志里需要能看到根因
+INIT_ERROR: Optional[str] = None
 
 
 def get_connection():
@@ -28,6 +34,7 @@ def get_connection():
 
 def init_db():
     """初始化数据库表"""
+    global INIT_ERROR
     conn = get_connection()
     try:
         conn.execute("""
@@ -58,7 +65,9 @@ def init_db():
 
         conn.commit()
         print(f"✅ 日志数据库初始化完成: {DB_PATH}")
-    except Exception as e:
+    except sqlite3.Error as e:
+        INIT_ERROR = f"{type(e).__name__}: {e}"
+        logger.exception("日志数据库初始化失败 %s", DB_PATH)
         print(f"❌ 数据库初始化失败: {e}")
     finally:
         conn.close()
@@ -95,8 +104,13 @@ def insert_log(
         ))
         conn.commit()
         return cursor.lastrowid
-    except Exception as e:
-        print(f"❌ 插入日志失败: {e}")
+    except sqlite3.Error as e:
+        # 日志写入失败不影响主流程, 但必须带上路径和初始化根因，否则无从排查
+        logger.error(
+            "插入请求日志失败 db=%s path=%s: %s%s",
+            DB_PATH, path, e,
+            f" (数据库初始化曾失败: {INIT_ERROR})" if INIT_ERROR else "",
+        )
         return -1
     finally:
         conn.close()

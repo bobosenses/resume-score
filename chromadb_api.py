@@ -11,8 +11,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
 import uvicorn
+import logging
 import os
 import time
+
+logger = logging.getLogger("chromadb_api")
 
 # ========== 配置 ==========
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -88,6 +91,7 @@ def health():
         chroma_client.heartbeat()
         return {"status": "ok", "chromadb": "connected"}
     except Exception as e:
+        logger.error("ChromaDB 健康检查失败 %s:%s: %s", CHROMA_HOST, CHROMA_PORT, e)
         return {"status": "error", "chromadb": str(e)}
 
 
@@ -97,12 +101,14 @@ def list_collections():
     collections = chroma_client.list_collections()
     result = []
     for c in collections:
+        name = c.name if hasattr(c, "name") else str(c)
         try:
-            name = c.name if hasattr(c, "name") else str(c)
             col = chroma_client.get_collection(name)
             result.append({"name": name, "count": col.count()})
-        except:
-            result.append({"name": str(c), "count": -1})
+        except Exception as exc:
+            # count=-1 单看不出是集合不可访还是真的为空, 因此把失败原因一并返回
+            logger.error("读取集合 %s 失败: %s", name, exc)
+            result.append({"name": name, "count": -1, "error": f"{type(exc).__name__}: {exc}"})
     return {"collections": result}
 
 

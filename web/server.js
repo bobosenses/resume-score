@@ -240,6 +240,23 @@ function mergeMainPipelineRules(base, override) {
     return out;
 }
 
+// 规则文件加载失败时的日志去重: path -> 上次已打印的失败特征
+var ruleLoadFailureSignatures = {};
+function logRuleLoadFailure(filePath, error, keptCache) {
+    var signature = error && error.code === 'ENOENT' ? 'missing' : 'error:' + (error && error.message);
+    if (ruleLoadFailureSignatures[filePath] === signature) return;
+    ruleLoadFailureSignatures[filePath] = signature;
+    var fallback = keptCache ? '沿用上次加载成功的规则' : '回退到内置默认规则';
+    if (signature === 'missing') {
+        console.warn('[rules] 规则文件不存在 ' + filePath + ', ' + fallback);
+    } else {
+        console.error('[rules] 规则文件加载失败 ' + filePath + ', ' + fallback + ': ' + (error && error.message));
+    }
+}
+function clearRuleLoadFailure(filePath) {
+    if (ruleLoadFailureSignatures[filePath]) delete ruleLoadFailureSignatures[filePath];
+}
+
 var mainPipelineRulesCache = null;
 var mainPipelineRulesMtime = 0;
 function loadMainPipelineRules() {
@@ -250,8 +267,12 @@ function loadMainPipelineRules() {
         var parsed = JSON.parse(fs.readFileSync(MAIN_PIPELINE_RULES_PATH, 'utf8'));
         mainPipelineRulesCache = mergeMainPipelineRules(defaults, parsed);
         mainPipelineRulesMtime = st.mtimeMs;
+        clearRuleLoadFailure(MAIN_PIPELINE_RULES_PATH);
         return mainPipelineRulesCache;
     } catch (e) {
+        // 文件损坏时不要用默认值覆盖已加载成功的规则, 否则线上评分口径会被静默改写
+        logRuleLoadFailure(MAIN_PIPELINE_RULES_PATH, e, !!mainPipelineRulesCache && e.code !== 'ENOENT');
+        if (mainPipelineRulesCache && e.code !== 'ENOENT') return mainPipelineRulesCache;
         mainPipelineRulesCache = defaults;
         mainPipelineRulesMtime = 0;
         return mainPipelineRulesCache;
@@ -265,10 +286,15 @@ function saveMainPipelineRules(update) {
         if (fs.existsSync(MAIN_PIPELINE_RULES_PATH)) {
             fs.copyFileSync(MAIN_PIPELINE_RULES_PATH, MAIN_PIPELINE_RULES_PATH + '.bak');
         }
-    } catch (e) {}
+    } catch (e) {
+        console.error('[rules] 备份失败 ' + MAIN_PIPELINE_RULES_PATH + '.bak, 继续写入新规则: ' + e.message);
+    }
     fs.writeFileSync(MAIN_PIPELINE_RULES_PATH, JSON.stringify(merged, null, 2), 'utf8');
     mainPipelineRulesCache = merged;
-    try { mainPipelineRulesMtime = fs.statSync(MAIN_PIPELINE_RULES_PATH).mtimeMs; } catch(e) { mainPipelineRulesMtime = Date.now(); }
+    try { mainPipelineRulesMtime = fs.statSync(MAIN_PIPELINE_RULES_PATH).mtimeMs; } catch(e) {
+        console.error('[rules] 写入后读取 mtime 失败 ' + MAIN_PIPELINE_RULES_PATH + ': ' + e.message);
+        mainPipelineRulesMtime = Date.now();
+    }
     return merged;
 }
 
@@ -331,8 +357,11 @@ function loadPromptRules() {
         var parsed = JSON.parse(fs.readFileSync(PROMPT_RULES_PATH, 'utf8'));
         promptRulesCache = mergePromptRules(parsed);
         promptRulesMtime = st.mtimeMs;
+        clearRuleLoadFailure(PROMPT_RULES_PATH);
         return promptRulesCache;
     } catch (e) {
+        logRuleLoadFailure(PROMPT_RULES_PATH, e, !!promptRulesCache && e.code !== 'ENOENT');
+        if (promptRulesCache && e.code !== 'ENOENT') return promptRulesCache;
         promptRulesCache = mergePromptRules({});
         promptRulesMtime = 0;
         return promptRulesCache;
@@ -342,10 +371,13 @@ function loadPromptRules() {
 function savePromptRules(update) {
     var merged = mergePromptRules(update || {});
     merged.updated_at = new Date().toISOString().replace('Z', '+08:00');
-    try { if (fs.existsSync(PROMPT_RULES_PATH)) fs.copyFileSync(PROMPT_RULES_PATH, PROMPT_RULES_PATH + '.bak'); } catch(e) {}
+    backupFileSafe(PROMPT_RULES_PATH);
     fs.writeFileSync(PROMPT_RULES_PATH, JSON.stringify(merged, null, 2), 'utf8');
     promptRulesCache = merged;
-    try { promptRulesMtime = fs.statSync(PROMPT_RULES_PATH).mtimeMs; } catch(e) { promptRulesMtime = Date.now(); }
+    try { promptRulesMtime = fs.statSync(PROMPT_RULES_PATH).mtimeMs; } catch(e) {
+        console.error('[rules] 写入后读取 mtime 失败 ' + PROMPT_RULES_PATH + ': ' + e.message);
+        promptRulesMtime = Date.now();
+    }
     return merged;
 }
 
@@ -368,7 +400,16 @@ function extractJSONLoose(text) {
     }
     var m = cleaned.match(/\{[\s\S]*\}/);
     if (m) { try { return JSON.parse(m[0]); } catch(e) {} }
+    // 所有候选都解析失败: 调用方只能拿到 null, 这里保留原文片段方便定位模型输出问题
+    console.warn('[extractJSONLoose] 未能从模型输出中解析出 JSON (len=' + cleaned.length + '): ' + cleaned.slice(0, 200));
     return null;
+}
+
+// 关键轮次的模型输出必须能解析成 JSON: 解析不出时直接报错,
+// 否则会以“各项 0 分”的形式静默产出一个看起来正常的评分结果
+function requireExtractedJSON(round, rawText, parsed) {
+    if (parsed && typeof parsed === 'object') return parsed;
+    throw new Error(round + ' 模型输出无法解析为 JSON: ' + String(rawText || '').replace(/\s+/g, ' ').slice(0, 200));
 }
 
 function callModelNonStreamGlobal(sysPrompt, userPrompt, maxTok, options) {
@@ -417,11 +458,31 @@ function callModelNonStreamGlobal(sysPrompt, userPrompt, maxTok, options) {
 }
 
 function readJsonFileSafe(filePath) {
-    try { return JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch(e) { return {}; }
+    try {
+        var parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        clearRuleLoadFailure(filePath);
+        return parsed;
+    } catch(e) {
+        logRuleLoadFailure(filePath, e, false);
+        return {};
+    }
+}
+
+// 读取待更新的规则文件: 文件不存在视为空对象, 但读取/解析失败必须抛出,
+// 否则一次只带部分字段的 PUT 会静默丢掉磁盘上已有的规则
+function readRulesForUpdate(filePath) {
+    try {
+        return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch (e) {
+        if (e.code === 'ENOENT') return {};
+        throw new Error('现有规则文件不可读或格式错误 ' + filePath + ': ' + e.message);
+    }
 }
 
 function backupFileSafe(filePath) {
-    try { if (fs.existsSync(filePath)) fs.copyFileSync(filePath, filePath + '.bak'); } catch(e) {}
+    try { if (fs.existsSync(filePath)) fs.copyFileSync(filePath, filePath + '.bak'); } catch(e) {
+        console.error('[rules] 备份失败 ' + filePath + '.bak, 继续写入新内容: ' + e.message);
+    }
 }
 
 function buildPromptRulesList() {
@@ -469,6 +530,7 @@ async function buildPromptRulesListWithNexis() {
             });
         });
     } catch (e) {
+        console.error('[prompt-rules] NexisOS prompt_template 查询失败: ' + e.message);
         result.nexisos_error = e.message;
     }
     return result;
@@ -1195,6 +1257,18 @@ function streamChatCompletion(messages, options, res) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
     }, (vllmRes) => {
+        // 上游报错时不能当成空流返回 200, 否则调用方看到的是“成功但没内容”
+        if (vllmRes.statusCode < 200 || vllmRes.statusCode >= 300) {
+            let errBody = '';
+            vllmRes.on('data', (chunk) => { errBody += chunk.toString(); });
+            vllmRes.on('end', () => {
+                console.error('[stream] vLLM status ' + vllmRes.statusCode + ': ' + errBody.slice(0, 300));
+                res.writeHead(502, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'vLLM status ' + vllmRes.statusCode, detail: errBody.slice(0, 500) }));
+            });
+            return;
+        }
+
         res.writeHead(200, {
             'Content-Type': 'application/x-ndjson; charset=utf-8',
             'Cache-Control': 'no-cache',
@@ -1202,6 +1276,7 @@ function streamChatCompletion(messages, options, res) {
         });
 
         let buffer = '';
+        let droppedLines = 0;
         vllmRes.on('data', (chunk) => {
             buffer += chunk.toString();
             const lines = buffer.split('\n');
@@ -1239,14 +1314,28 @@ function streamChatCompletion(messages, options, res) {
                             prompt_eval_count: usage.prompt_tokens || 0,
                         }) + '\n');
                     }
-                } catch (e) { /* skip bad lines */ }
+                } catch (e) {
+                    droppedLines++;
+                    if (droppedLines <= 3) {
+                        console.warn('[stream] 丢弃无法解析的 SSE 行 (#' + droppedLines + '): ' + data.slice(0, 200));
+                    }
+                }
             }
         });
 
-        vllmRes.on('end', () => { res.end(); });
+        vllmRes.on('error', (e) => {
+            console.error('[stream] vLLM 响应流中断: ' + e.message);
+            res.end();
+        });
+        vllmRes.on('end', () => {
+            if (droppedLines) console.warn('[stream] 本次响应共丢弃 ' + droppedLines + ' 行无法解析的 SSE 数据');
+            res.end();
+        });
     });
 
     req.on('error', (e) => {
+        console.error('[stream] vLLM 请求失败: ' + e.message);
+        if (res.headersSent) return res.end();
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: e.message }));
     });
@@ -1299,6 +1388,17 @@ function chatWithVLLM(messages, options, res) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
     }, (vllmRes) => {
+        if (vllmRes.statusCode < 200 || vllmRes.statusCode >= 300) {
+            let errBody = '';
+            vllmRes.on('data', (chunk) => { errBody += chunk.toString(); });
+            vllmRes.on('end', () => {
+                console.error('[chat] vLLM status ' + vllmRes.statusCode + ': ' + errBody.slice(0, 300));
+                res.writeHead(502, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'vLLM status ' + vllmRes.statusCode, detail: errBody.slice(0, 500) }));
+            });
+            return;
+        }
+
         res.writeHead(200, {
             'Content-Type': 'application/x-ndjson; charset=utf-8',
             'Cache-Control': 'no-cache',
@@ -1306,6 +1406,7 @@ function chatWithVLLM(messages, options, res) {
         });
 
         let buffer = '';
+        let droppedLines = 0;
         vllmRes.on('data', (chunk) => {
             buffer += chunk.toString();
             const lines = buffer.split('\n');
@@ -1347,14 +1448,28 @@ function chatWithVLLM(messages, options, res) {
                             done: true,
                         }) + '\n');
                     }
-                } catch (e) { /* skip bad lines */ }
+                } catch (e) {
+                    droppedLines++;
+                    if (droppedLines <= 3) {
+                        console.warn('[chat] 丢弃无法解析的 SSE 行 (#' + droppedLines + '): ' + data.slice(0, 200));
+                    }
+                }
             }
         });
 
-        vllmRes.on('end', () => { res.end(); });
+        vllmRes.on('error', (e) => {
+            console.error('[chat] vLLM 响应流中断: ' + e.message);
+            res.end();
+        });
+        vllmRes.on('end', () => {
+            if (droppedLines) console.warn('[chat] 本次响应共丢弃 ' + droppedLines + ' 行无法解析的 SSE 数据');
+            res.end();
+        });
     });
 
     req.on('error', (e) => {
+        console.error('[chat] vLLM 请求失败: ' + e.message);
+        if (res.headersSent) return res.end();
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: e.message }));
     });
@@ -1496,7 +1611,7 @@ const server = http.createServer((req, res) => {
                     var parsed = await readStructuredResumeR1(resumeId, resumeText);
                     if (!parsed) {
                         var raw = await callModelNonStreamGlobal(sysPrompt, indexedR1UserPrompt(resumeText), 600, { timeoutMs: 240000 });
-                        parsed = finalizeIndexedR1(extractJSONLoose(raw) || {}, resumeText);
+                        parsed = finalizeIndexedR1(requireExtractedJSON('R1', raw, extractJSONLoose(raw)), resumeText);
                     }
                     if (!isUsableR1Info(parsed)) throw new Error('R1 输出缺少有效经历和核心字段');
                     await writeResumeR1Cache(resumeId, parsed, Date.now() - startedAt, R1_CACHE_PROMPT_VERSION);
@@ -1565,6 +1680,7 @@ const server = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/api/monitor') {
         try {
             var gpu = { util: 0, memUsed: 0, memFree: 0, temp: 0, power: 0 };
+            var monitorErrors = {};
             try {
                 var gpuOut = execSync(
                     'nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.free,temperature.gpu,power.draw --format=csv,noheader',
@@ -1574,7 +1690,11 @@ const server = http.createServer((req, res) => {
                 if (gpuParts.length >= 5) {
                     gpu = { util: parseFloat(gpuParts[0]), memUsed: parseInt(gpuParts[1]), memFree: parseInt(gpuParts[2]), temp: parseInt(gpuParts[3]), power: parseFloat(gpuParts[4]) };
                 }
-            } catch (ee) { /* GPU query failed */ }
+            } catch (ee) {
+                // 报告采集失败原因, 不要让前端把全 0 当成 GPU 空闲
+                monitorErrors.gpu = ee.message;
+                console.error('[monitor] nvidia-smi 采集失败: ' + ee.message);
+            }
 
             var history = [];
             try {
@@ -1595,7 +1715,10 @@ const server = http.createServer((req, res) => {
                         });
                     }
                 }
-            } catch (ee) { /* log read failed */ }
+            } catch (ee) {
+                monitorErrors.vllmLog = ee.message;
+                console.error('[monitor] 读取 vLLM 日志失败 ' + VLLM_LOG_PATH + ': ' + ee.message);
+            }
 
             var now = history.length > 0 ? history[history.length - 1] : { prompt: 0, gen: 0, running: 0, waiting: 0, kvCache: 0, prefixHit: 0 };
 
@@ -1603,6 +1726,7 @@ const server = http.createServer((req, res) => {
             return res.end(JSON.stringify({
                 gpu: gpu,
                 now: now,
+                errors: Object.keys(monitorErrors).length ? monitorErrors : null,
                 history: history.slice(-40),
                 scoringConcurrency: Object.assign({}, scoringConcurrencyState, gpuScheduler.status(), directVllmSemaphore.stats())
             }));
@@ -1971,8 +2095,13 @@ const server = http.createServer((req, res) => {
             res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
             return res.end(JSON.stringify(data));
         } catch (e) {
-            res.writeHead(404, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ error: '打分规则文件未找到' }));
+            console.error('[api/scoring-rules] 读取失败 ' + SCORING_RULES_PATH + ': ' + e.message);
+            if (e.code === 'ENOENT') {
+                res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+                return res.end(JSON.stringify({ error: '打分规则文件未找到' }));
+            }
+            res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+            return res.end(JSON.stringify({ error: '打分规则文件读取失败: ' + e.message }));
         }
     }
 
@@ -1982,8 +2111,14 @@ const server = http.createServer((req, res) => {
         req.on('end', () => {
             try {
                 const update = JSON.parse(body);
-                let current = {};
-                try { current = JSON.parse(fs.readFileSync(SCORING_RULES_PATH, 'utf8')); } catch(e) {}
+                let current;
+                try {
+                    current = readRulesForUpdate(SCORING_RULES_PATH);
+                } catch (readError) {
+                    console.error('[api/scoring-rules] ' + readError.message);
+                    res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+                    return res.end(JSON.stringify({ error: readError.message }));
+                }
 
                 if (update.rules !== undefined) current.rules = update.rules;
                 if (update.system_prompt !== undefined) current.system_prompt = update.system_prompt;
@@ -2015,8 +2150,13 @@ const server = http.createServer((req, res) => {
             res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
             return res.end(JSON.stringify(data));
         } catch (e) {
-            res.writeHead(404, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ error: '解析规则文件未找到' }));
+            console.error('[api/parse-rules] 读取失败 ' + PARSE_RULES_PATH + ': ' + e.message);
+            if (e.code === 'ENOENT') {
+                res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+                return res.end(JSON.stringify({ error: '解析规则文件未找到' }));
+            }
+            res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+            return res.end(JSON.stringify({ error: '解析规则文件读取失败: ' + e.message }));
         }
     }
 
@@ -2026,8 +2166,14 @@ const server = http.createServer((req, res) => {
         req.on('end', () => {
             try {
                 const update = JSON.parse(body);
-                let current = {};
-                try { current = JSON.parse(fs.readFileSync(PARSE_RULES_PATH, 'utf8')); } catch(e) {}
+                let current;
+                try {
+                    current = readRulesForUpdate(PARSE_RULES_PATH);
+                } catch (readError) {
+                    console.error('[api/parse-rules] ' + readError.message);
+                    res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+                    return res.end(JSON.stringify({ error: readError.message }));
+                }
 
                 if (update.rules !== undefined) current.rules = update.rules;
                 if (update.version !== undefined) current.version = update.version;
@@ -2752,7 +2898,7 @@ const server = http.createServer((req, res) => {
                     var otherProds = (info?.otherProducts || []).join('、');
                     const r23Input = '【JD信息】\nJD产品：' + (jdText.match(/产品[：:]\s*(.+)/)?.[1] || '未知') + '\nJD行业：' + (jdText.match(/行业[：:]\s*(.+)/)?.[1] || '未知') + '\nJD职位：' + (jdText.match(/职位名称[：:]\s*(.+)/)?.[1] || '未知') + '\nJD目标公司：' + (targetCompanies || '无') + '\nJD工作职责：' + (jdDuty || '无') + '\nJD原始要求：' + (jdRawReq || '无') + '\n\n【候选人提取信息】\n行业=' + (info?.industry || '') + '\n主线产品=' + (info?.mainProduct || '') + '\n产品工作内容=' + (info?.mainProductDetail || '') + '\n其他产品=' + (otherProds || '无') + '\n职能=' + (info?.mainFunction || '') + '\n职能内容=' + (info?.mainFunctionDetail || '') + '\n最近公司=' + (info?.latestCompany || '') + '\n最近职位=' + (info?.latestPosition || '') + '\n\n【候选人原始简历（参考，以提取信息为准）】\n' + (resumeText || '').substring(0, 2000);
                     const r23 = await callModelNonStream(SYS23, r23Input, 760);
-                    const combined23 = extractJSON(r23) || {};
+                    const combined23 = requireExtractedJSON('R2/R3', r23, extractJSON(r23));
                     const prod = normalizeStructuredMatch((combined23.product && typeof combined23.product === 'object') ? combined23.product : (combined23.productScore !== undefined ? combined23 : {}), 'productScore');
                     const func = normalizeStructuredMatch((combined23.function && typeof combined23.function === 'object') ? combined23.function : (combined23.functionScore !== undefined ? combined23 : {}), 'functionScore');
                     sendEvent('step', { step: 2, name: '产品匹配判断', status: 'done', result: prod });
@@ -2797,7 +2943,7 @@ const server = http.createServer((req, res) => {
                     r4Input += '\n请逐条判断每项是否满足(met=true/false)，输出JSON。';
 
                     const r4 = await callModelNonStream(SYS4, r4Input, 720);
-                    const dim = extractJSON(r4);
+                    const dim = requireExtractedJSON('R4', r4, extractJSON(r4));
                     console.log('[DEBUG SYS4 raw items]', JSON.stringify(dim?.items?.map(function(i){return i.name;})));
 
                     // === 代码计算最终总分 ===
@@ -3360,7 +3506,7 @@ const server = http.createServer((req, res) => {
                         info = normalizeResumeInfo(structuredR1);
                     } else {
                         const r1 = await callModelNonStream(indexedR1SystemPrompt(SYS1), indexedR1UserPrompt(resumeText), 600);
-                        info = normalizeResumeInfo(finalizeIndexedR1(extractJSON(r1), resumeText));
+                        info = normalizeResumeInfo(finalizeIndexedR1(requireExtractedJSON('R1', r1, extractJSON(r1)), resumeText));
                     }
                     sendEvent('step', { step: 1, name: '简历信息提取', status: 'done', result: info });
 
@@ -3371,14 +3517,14 @@ const server = http.createServer((req, res) => {
                     var otherProds = (info?.otherProducts || []).join('、');
                     const r2Input = 'JD产品：' + (jdText.match(/产品[：:]\s*(.+)/)?.[1] || '未知') + '\nJD行业：' + (jdText.match(/行业[：:]\s*(.+)/)?.[1] || '未知') + '\nJD目标公司：' + (targetCompanies || '无') + '\nJD工作职责：' + (jdDuty || '无') + '\nJD原始要求：' + (jdRawReq || '无') + '\n\n【候选人提取信息】\n行业=' + (info?.industry || '') + '\n主线产品=' + (info?.mainProduct || '') + '\n工作内容=' + (info?.mainProductDetail || '') + '\n其他产品=' + (otherProds || '无') + '\n最近公司=' + (info?.latestCompany || '') + '\n最近职位=' + (info?.latestPosition || '') + '\n\n【候选人原始简历（参考，以提取信息为准）】\n' + (resumeText || '').substring(0, 2000);
                     const r2 = await callModelNonStream(SYS2, r2Input, 360);
-                    const prod = extractJSON(r2);
+                    const prod = requireExtractedJSON('R2', r2, extractJSON(r2));
                     sendEvent('step', { step: 2, name: '产品匹配判断', status: 'done', result: prod });
 
                     // Round 3
                     sendEvent('step', { step: 3, name: '职能匹配判断', status: 'running' });
                     const r3Input = 'JD职位：' + (jdText.match(/职位名称[：:]\s*(.+)/)?.[1] || '未知') + '\nJD职责：' + (jdText.match(/工作职责[：:]\s*(.+)/)?.[1] || '未知') + '\n\n【候选人提取信息】\n职能=' + (info?.mainFunction || '') + '\n职能内容=' + (info?.mainFunctionDetail || '') + '\n职位=' + (info?.latestPosition || '') + '\n\n【候选人原始简历（参考，以提取信息为准）】\n' + (resumeText || '').substring(0, 2000);
                     const r3 = await callModelNonStream(SYS3, r3Input, 360);
-                    const func = extractJSON(r3);
+                    const func = requireExtractedJSON('R3', r3, extractJSON(r3));
                     sendEvent('step', { step: 3, name: '职能匹配判断', status: 'done', result: func });
 
                     // === [3轮版] R4 砍除: 4 个 meta 字段用代码兜底 ===
@@ -3951,7 +4097,7 @@ const server = http.createServer((req, res) => {
                             var parsed = await readStructuredResumeR1(resumeIdForCache, resumeText);
                             if (!parsed) {
                                 const r1 = await callModelNonStream(SYS1, indexedR1UserPrompt(resumeText), 600);
-                                parsed = finalizeIndexedR1(extractJSON(r1) || {}, resumeText);
+                                parsed = finalizeIndexedR1(requireExtractedJSON('R1', r1, extractJSON(r1)), resumeText);
                             }
                             if (!isUsableR1Info(parsed)) throw new Error('R1 输出缺少有效经历和核心字段');
                             if (resumeIdForCache && isUsableR1Info(parsed)) {
@@ -3984,13 +4130,13 @@ const server = http.createServer((req, res) => {
                     var otherProds = (info?.otherProducts || []).join('、');
                     const r2Input = 'JD产品：' + (jdText.match(/产品[：:]\s*(.+)/)?.[1] || '未知') + '\nJD行业：' + (jdText.match(/行业[：:]\s*(.+)/)?.[1] || '未知') + '\nJD目标公司：' + (targetCompanies || '无') + '\nJD工作职责：' + (jdDuty || '无') + '\nJD原始要求：' + (jdRawReq || '无') + '\n\n【候选人提取信息】\n行业=' + (info?.industry || '') + '\n主线产品=' + (info?.mainProduct || '') + '\n工作内容=' + (info?.mainProductDetail || '') + '\n其他产品=' + (otherProds || '无') + '\n最近公司=' + (info?.latestCompany || '') + '\n最近职位=' + (info?.latestPosition || '') + '\n\n【近3年主线经历(JS判定)】\n' + mainSummary + '\n\n【候选人原始简历(参考)】\n' + (resumeText || '').substring(0, 2000);
                     const r2 = await callModelNonStream(SYS2, r2Input, 520);
-                    const prod = normalizeStructuredMatch(extractJSON(r2) || {}, 'productScore');
+                    const prod = normalizeStructuredMatch(requireExtractedJSON('R2', r2, extractJSON(r2)), 'productScore');
 
                     // === R3: 职能匹配 ===
                     sendEvent('step', { step: 3, name: '职能匹配判断', status: 'running' });
                     const r3Input = 'JD职位：' + (jdText.match(/职位名称[：:]\s*(.+)/)?.[1] || '未知') + '\nJD职责：' + (jdText.match(/工作职责[：:]\s*(.+)/)?.[1] || '未知') + '\n\n【候选人提取信息】\n职能=' + (info?.mainFunction || '') + '\n职能内容=' + (info?.mainFunctionDetail || '') + '\n职位=' + (info?.latestPosition || '') + '\n\n【近3年主线经历(JS判定)】\n' + mainSummary + '\n\n【候选人原始简历(参考)】\n' + (resumeText || '').substring(0, 2000);
                     const r3 = await callModelNonStream(SYS3, r3Input, 520);
-                    const func = normalizeStructuredMatch(extractJSON(r3) || {}, 'functionScore');
+                    const func = normalizeStructuredMatch(requireExtractedJSON('R3', r3, extractJSON(r3)), 'functionScore');
                     var semiconductorCorrection = applyBroadSemiconductorCorrection({
                         product: (jdText.match(/产品[：:]\s*(.+)/) || [])[1] || '',
                         title: (jdText.match(/职位名称[：:]\s*(.+)/) || [])[1] || '',
@@ -4401,9 +4547,16 @@ server.listen(PORT, '0.0.0.0', () => {
 
 function shutdown() {
     server.close(async function() {
-        await careerProfileGenerator.close().catch(function() {});
-        await closeScoringRequestLogger().catch(function() {});
-        process.exit(0);
+        var failed = false;
+        await careerProfileGenerator.close().catch(function(e) {
+            failed = true;
+            console.error('[shutdown] career profile generator close failed: ' + e.message);
+        });
+        await closeScoringRequestLogger().catch(function(e) {
+            failed = true;
+            console.error('[shutdown] scoring request logger close failed: ' + e.message);
+        });
+        process.exit(failed ? 1 : 0);
     });
 }
 

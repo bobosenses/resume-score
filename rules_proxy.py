@@ -10,6 +10,7 @@ Rules Injection Proxy for vLLM
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -27,6 +28,8 @@ import uvicorn
 
 # 导入日志数据库模块
 from log_db import insert_log, query_logs, get_log_detail, get_stats
+
+logger = logging.getLogger("rules_proxy")
 
 # ========== 配置 ==========
 BASE_DIR = Path(__file__).parent
@@ -78,9 +81,15 @@ def load_scoring_rules() -> dict:
         with open(RULES_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
+        logger.warning("规则文件不存在: %s", RULES_FILE)
         return {"enabled": False, "error": "规则文件不存在"}
-    except json.JSONDecodeError:
-        return {"enabled": False, "error": "规则文件格式错误"}
+    except json.JSONDecodeError as exc:
+        logger.error("规则文件格式错误 %s: %s", RULES_FILE, exc)
+        return {"enabled": False, "error": f"规则文件格式错误: {exc}"}
+    except OSError as exc:
+        # 权限/IO 错误之前会直接冒泡成 500, 这里统一降为“规则不可用”并保留原因
+        logger.error("规则文件读取失败 %s: %s", RULES_FILE, exc)
+        return {"enabled": False, "error": f"规则文件读取失败: {exc}"}
 
 
 def save_scoring_rules(data: dict) -> None:
@@ -235,6 +244,13 @@ async def score_multi_round(request: Request):
             content=body,
             headers={"Content-Type": "application/json"},
         ) as resp:
+            if resp.status_code != 200:
+                # 已经以 200 开了流, 至少把上游错误作为 error 事件告知调用方并落日志
+                detail = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                logger.error("多轮打分上游返回 %s: %s", resp.status_code, detail)
+                message = json.dumps({"message": f"多轮打分服务返回 {resp.status_code}: {detail}"}, ensure_ascii=False)
+                yield f"event: error\ndata: {message}\n\n".encode("utf-8")
+                return
             async for chunk in resp.aiter_bytes():
                 yield chunk
 
@@ -287,6 +303,12 @@ async def proxy_stream_to_vllm(http_client: httpx.AsyncClient, method: str, path
             content=body,
             headers=forward_headers,
         ) as resp:
+            if resp.status_code != 200:
+                detail = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                logger.error("vLLM 流式请求 %s 返回 %s: %s", path, resp.status_code, detail)
+                message = json.dumps({"error": {"message": f"vLLM 返回 {resp.status_code}: {detail}"}}, ensure_ascii=False)
+                yield f"data: {message}\n\ndata: [DONE]\n\n".encode("utf-8")
+                return
             async for chunk in resp.aiter_bytes():
                 yield chunk
 
@@ -305,8 +327,13 @@ async def health(request: Request):
     try:
         resp = await request.app.state.http.get(f"{VLLM_BASE}/health", timeout=httpx.Timeout(5.0))
         vllm_ok = resp.status_code == 200
-    except Exception:
+        vllm_error = None if vllm_ok else f"vLLM /health 返回 {resp.status_code}"
+        if vllm_error:
+            logger.warning(vllm_error)
+    except httpx.HTTPError as exc:
         vllm_ok = False
+        vllm_error = f"{type(exc).__name__}: {exc}"
+        logger.warning("vLLM 健康检查失败 %s: %s", VLLM_BASE, vllm_error)
 
     rules = load_scoring_rules()
     rules_ok = "error" not in rules and rules.get("enabled", False)
@@ -314,7 +341,9 @@ async def health(request: Request):
     return {
         "proxy": "ok",
         "vllm": "ok" if vllm_ok else "unreachable",
+        "vllm_error": vllm_error,
         "scoring_rules": "ok" if rules_ok else "disabled",
+        "scoring_rules_error": rules.get("error"),
     }
 
 
@@ -333,7 +362,8 @@ async def vllm_proxy(request: Request, path: str):
         # 记录日志
         try:
             request_body = (await request.body()).decode("utf-8", errors="ignore")
-        except:
+        except Exception as exc:
+            logger.warning("读取请求体用于日志失败 %s: %s", full_path, exc)
             request_body = None
 
         await async_insert_log(
@@ -511,30 +541,47 @@ async def vllm_proxy(request: Request, path: str):
                 current_event = ""
                 final_score = None
                 error_msg = None
+                dropped_lines = 0
 
-                async for chunk in mr_resp.aiter_bytes():
-                    text = chunk.decode("utf-8", errors="replace")
-                    buffer += text
+                # 上游非 200 时不要继续读流, 直接把上游状态和响应体作为错误返回
+                if mr_resp.status_code != 200:
+                    detail = (await mr_resp.aread()).decode("utf-8", errors="replace")[:300]
+                    error_msg = f"多轮打分服务返回 {mr_resp.status_code}: {detail}"
+                    logger.error(error_msg)
+                else:
+                    async for chunk in mr_resp.aiter_bytes():
+                        text = chunk.decode("utf-8", errors="replace")
+                        buffer += text
 
-                    while "\n" in buffer:
-                        line_end = buffer.index("\n")
-                        line = buffer[:line_end].strip()
-                        buffer = buffer[line_end + 1:]
+                        while "\n" in buffer:
+                            line_end = buffer.index("\n")
+                            line = buffer[:line_end].strip()
+                            buffer = buffer[line_end + 1:]
 
-                        if line.startswith("event: "):
-                            current_event = line[7:]
-                        elif line.startswith("data: ") and current_event:
-                            try:
-                                data = json.loads(line[6:])
-                            except Exception:
+                            if line.startswith("event: "):
+                                current_event = line[7:]
+                            elif line.startswith("data: ") and current_event:
+                                try:
+                                    data = json.loads(line[6:])
+                                except json.JSONDecodeError:
+                                    dropped_lines += 1
+                                    current_event = ""
+                                    continue
+
+                                if current_event == "done":
+                                    final_score = data.get("finalScore", {})
+                                elif current_event == "error":
+                                    error_msg = data.get("message", "多轮打分错误")
                                 current_event = ""
-                                continue
 
-                            if current_event == "done":
-                                final_score = data.get("finalScore", {})
-                            elif current_event == "error":
-                                error_msg = data.get("message", "多轮打分错误")
-                            current_event = ""
+                # 无 done 事件时不能返回空流, 否则调用方看到的是“成功但没结果”
+                if final_score is None and not error_msg:
+                    error_msg = "多轮打分服务未返回 done 事件"
+                    if dropped_lines:
+                        error_msg += f"（另有 {dropped_lines} 行 SSE 数据无法解析）"
+                    logger.error(error_msg)
+                elif dropped_lines:
+                    logger.warning("多轮打分 SSE 流中有 %d 行无法解析", dropped_lines)
 
                 # 只输出最终结果（单个 chunk）
                 if final_score is not None:
@@ -598,18 +645,30 @@ async def vllm_proxy(request: Request, path: str):
                     if line.startswith("data: ") and not line.startswith("data: [DONE]"):
                         try:
                             chunk_data = json.loads(line[6:])
-                            delta = (chunk_data.get("choices", [{}])[0].get("delta", {}) or {}).get("content", "")
-                            if delta:
-                                full_content += delta
-                        except Exception:
-                            pass
+                        except json.JSONDecodeError as exc:
+                            logger.error("多轮打分非流式聚合时 chunk 解析失败: %s line=%.200s", exc, line)
+                            continue
+                        delta = (chunk_data.get("choices", [{}])[0].get("delta", {}) or {}).get("content", "")
+                        if delta:
+                            full_content += delta
 
-            # 解析 finalScore
+            # 解析 finalScore: 拿不到结果时必须报错, 不能返回内容为空的“成功”响应
             final_result = None
-            try:
-                final_result = json.loads(full_content)
-            except Exception:
-                pass
+            if full_content:
+                try:
+                    final_result = json.loads(full_content)
+                except json.JSONDecodeError as exc:
+                    logger.error("多轮打分结果不是合法 JSON: %s content=%.300s", exc, full_content)
+            if final_result is None or (isinstance(final_result, dict) and final_result.get("error")):
+                detail = (
+                    str(final_result.get("error")) if isinstance(final_result, dict) and final_result.get("error")
+                    else (f"结果不是合法 JSON: {full_content[:300]}" if full_content else "未返回任何结果")
+                )
+                logger.error("多轮打分失败: %s", detail)
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": {"message": f"多轮打分失败: {detail}", "type": "upstream_error"}},
+                )
 
             mr_id = "chatcmpl-" + str(int(time.time() * 1000))
             return JSONResponse(content={
@@ -719,7 +778,13 @@ async def vllm_proxy(request: Request, path: str):
             usage = resp_json.get("usage", {})
             prompt_tokens = usage.get("prompt_tokens")
             completion_tokens = usage.get("completion_tokens")
-        except:
+            parse_error = None
+        except ValueError as exc:
+            logger.error(
+                "vLLM 响应不是合法 JSON (status=%s): %s body=%.300s",
+                resp.status_code, exc, resp.text,
+            )
+            parse_error = str(exc)
             resp_body_str = resp.text
             prompt_tokens = None
             completion_tokens = None
@@ -740,10 +805,20 @@ async def vllm_proxy(request: Request, path: str):
             completion_tokens=completion_tokens
         )
 
-        try:
-            return JSONResponse(content=resp.json(), status_code=resp.status_code)
-        except Exception:
-            return JSONResponse(content={"error": resp.text}, status_code=resp.status_code)
+        if parse_error is not None:
+            # 上游返回了 200 但 body 不可解析时, 不能再以 200 向上报“成功”
+            status_code = resp.status_code if resp.status_code >= 400 else 502
+            return JSONResponse(
+                content={
+                    "error": {
+                        "message": f"vLLM 响应不是合法 JSON: {parse_error}",
+                        "detail": resp.text[:500],
+                        "type": "upstream_error",
+                    }
+                },
+                status_code=status_code,
+            )
+        return JSONResponse(content=resp.json(), status_code=resp.status_code)
 
 
 # ========== 兼容 OpenAI SDK 的其他路径 ==========
@@ -759,7 +834,8 @@ async def catch_all(request: Request, path: str):
 
     try:
         return JSONResponse(content=resp.json(), status_code=resp.status_code)
-    except Exception:
+    except ValueError as exc:
+        logger.warning("透传响应不是 JSON, 以文本返回 %s (status=%s): %s", full_path, resp.status_code, exc)
         return JSONResponse(content={"text": resp.text}, status_code=resp.status_code)
 
 
